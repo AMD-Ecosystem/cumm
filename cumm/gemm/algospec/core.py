@@ -66,6 +66,17 @@ def get_available_algo_str_from_arch(arch: Tuple[int, int]):
 
 
 _AMD_MFMA_GFX = ("gfx90a", "gfx942", "gfx950")
+# targets with the 16x16x16 fp16/bf16 WMMA instructions, by operand layout.
+# gfx1250 defines __GFX12__ but lacks them.
+AMD_WMMA_GFX11 = ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150",
+                  "gfx1151", "gfx1152", "gfx1153")
+AMD_WMMA_GFX12 = ("gfx1200", "gfx1201")
+
+
+def amd_target_guard(targets) -> str:
+    """preprocessor condition that holds in the device pass of any of the
+    gfx targets."""
+    return " || ".join(f"defined(__{t}__)" for t in targets)
 
 
 def get_available_algo_str_from_gfx(gfx_arch: str) -> List[str]:
@@ -78,7 +89,7 @@ def get_available_algo_str_from_gfx(gfx_arch: str) -> List[str]:
     res: List[str] = []
     if gfx in _AMD_MFMA_GFX:
         res.append(GemmAlgo.AmdMfma.value)
-    elif gfx.startswith("gfx11") or gfx.startswith("gfx12"):
+    elif gfx in AMD_WMMA_GFX11 or gfx in AMD_WMMA_GFX12:
         res.append(GemmAlgo.AmdWmma.value)
     res.extend([GemmAlgo.SimtDP4A.value, GemmAlgo.SimtDP2A.value,
                 GemmAlgo.Simt.value])

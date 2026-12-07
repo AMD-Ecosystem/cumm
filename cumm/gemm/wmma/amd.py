@@ -18,11 +18,15 @@ import pccm
 from cumm import dtypes
 from cumm.common import TensorViewNVRTC
 from cumm.gemm import bases
+from cumm.gemm.algospec.core import (AMD_WMMA_GFX11, AMD_WMMA_GFX12,
+                                     amd_target_guard)
 
 # device targets the generated instructions exist on
 MFMA_ARCH_GUARD = ("defined(__gfx90a__) || defined(__gfx942__) || "
                    "defined(__gfx950__)")
-WMMA_ARCH_GUARD = "defined(__GFX11__) || defined(__GFX12__)"
+WMMA_ARCH_GUARD = amd_target_guard(AMD_WMMA_GFX11 + AMD_WMMA_GFX12)
+# device pass of a target with the gfx12 WMMA layout
+WMMA_GFX12_GUARD = amd_target_guard(AMD_WMMA_GFX12)
 
 
 class WarpMmaAmd(bases.WarpMma):
@@ -110,7 +114,7 @@ class WarpMmaAmd(bases.WarpMma):
         code.raw(f"""
         D = C;
         #if defined(__HIP_DEVICE_COMPILE__) && ({self.arch_guard})
-        #if defined(__GFX12__)
+        #if {WMMA_GFX12_GUARD}
         constexpr int kOperand = 8;
         #else
         constexpr int kOperand = 16;
@@ -133,7 +137,7 @@ class WarpMmaAmd(bases.WarpMma):
             for (int j = 0; j < {self.blocks_n}; ++j){{
                 acc_t c;
                 __builtin_memcpy(&c, &D[(i * {self.blocks_n} + j) * {acc}], sizeof(c));
-        #if defined(__GFX12__)
+        #if {WMMA_GFX12_GUARD}
                 c = __builtin_amdgcn_wmma_f32_16x16x16_{name}_w32_gfx12(a[i], b[j], c);
         #else
                 c = __builtin_amdgcn_wmma_f32_16x16x16_{name}_w32(a[i], b[j], c);

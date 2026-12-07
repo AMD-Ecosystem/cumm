@@ -21,19 +21,19 @@ from cumm.gemm.bases import (GemmApply, GemmInputIterator,
                              GemmOutputOp, GemmOutSmemLoader,
                              GemmOutWarpIterator)
 from cumm.gemm.core import MetaArray, seq
-from cumm.gemm.wmma.amd import WarpMmaAmd
+from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD, WarpMmaAmd
 
 from .core import GemmAlgo, ShuffleStrideType, TensorOp
 
-_RDNA_ROW_BASE = """
-#if defined(__GFX12__)
+_RDNA_ROW_BASE = f"""
+#if {WMMA_GFX12_GUARD}
 int row_base = 8 * ((lane % 32) / 16);
 #else
 int row_base = (lane % 32) / 16;
 #endif
 """
-_RDNA_ROW_STEP = """
-#if defined(__GFX12__)
+_RDNA_ROW_STEP = f"""
+#if {WMMA_GFX12_GUARD}
 constexpr int kRowStep = 1;
 #else
 constexpr int kRowStep = 2;

@@ -14,6 +14,7 @@ from cumm import dtypes
 from cumm.common import GemmBasicKernel, TensorViewNVRTC
 from cumm.gemm import bases, thread_map
 from cumm.gemm.core import MetaArray, seq
+from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD
 
 
 def amd_smem_ld(tile_k: int, num_stage: int, dtype: dtypes.DType) -> int:
@@ -163,7 +164,7 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         code.arg("warp_idx_k,warp_idx_residual,lane_idx", "int")
         if self.rdna_layouts:
             code.raw(f"""
-            #if defined(__GFX12__)
+            #if {WMMA_GFX12_GUARD}
             int k_offset = ((lane_idx % 32) / 16) * 8;
             #else
             int k_offset = 0;
@@ -189,7 +190,7 @@ class AmdWarpIterator(bases.GemmWarpIterator):
             # 16-byte pieces: two per block on gfx11, one on gfx12
             code.raw(f"""
             auto frag_ptr = reinterpret_cast<int4*>(&frag);
-            #if defined(__GFX12__)
+            #if {WMMA_GFX12_GUARD}
             constexpr int kPieces = 1;
             #else
             constexpr int kPieces = 2;
