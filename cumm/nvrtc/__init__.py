@@ -1,6 +1,7 @@
 import dataclasses
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import traceback
 from typing import Any, ContextManager, Dict, List, Optional, Sequence, Set, Tuple, Union, TYPE_CHECKING
@@ -45,10 +46,27 @@ def get_cudadevrt_path():
     return None
 
 
+def _find_llvm_cxxfilt() -> Optional[str]:
+    from cumm.constants import CUMM_ROCM_PATH
+    exe = "llvm-cxxfilt.exe" if compat.InWindows else "llvm-cxxfilt"
+    if CUMM_ROCM_PATH is not None:
+        for d in ["lib/llvm/bin", "llvm/bin", "bin"]:
+            path = CUMM_ROCM_PATH / d / exe
+            if path.exists():
+                return str(path)
+    return shutil.which(exe)
+
+
 def cufilt(name: str):
     res = tv.cufilt(name)
     if res:
         return res
+    elif CUMM_HIP_BUILD:
+        # there is no cu++filt on a ROCm machine
+        cxxfilt = _find_llvm_cxxfilt()
+        if cxxfilt is None:
+            raise RuntimeError(f"can't demangle {name}: llvm-cxxfilt not found")
+        return subprocess.check_output([cxxfilt, name]).decode("utf-8").strip()
     else:
         # if fail, use cu++filt.
         # in windows, gcc-style demangle isn't available.

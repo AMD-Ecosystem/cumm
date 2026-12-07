@@ -222,12 +222,17 @@ public:
       TV_ASSERT_RT_ERR(!ptx_.empty(), "PTX is empty!!!");
       return ptx_;
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    TV_THROW_RT_ERR("PTX is not available on HIP, use cubin() for the code "
+                    "object");
+#else
     size_t ptxSize;
     TV_NVRTC_SAFE_CALL(nvrtcGetPTXSize(prog_, &ptxSize));
     std::string ptx(ptxSize, '0');
     TV_NVRTC_SAFE_CALL(nvrtcGetPTX(prog_, &ptx[0]));
 
     return ptx;
+#endif
 #else
     return "";
 #endif

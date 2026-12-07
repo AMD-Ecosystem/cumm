@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cuda.h>
+#include <hip/hiprtc.h>
 #include <tensorview/core/common.h>
 
 namespace tv {

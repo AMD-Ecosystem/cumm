@@ -431,9 +431,7 @@ def get_hip_archs() -> List[str]:
 def _get_hip_device_cflags() -> List[str]:
     flags = ["-x", "hip", f"--rocm-path={_get_rocm_path()}", "-fno-gpu-rdc"]
     flags += [f"--offload-arch={a}" for a in get_hip_archs()]
-    # HIP marks hipError_t [[nodiscard]]; tensorview ignores the result of
-    # cleanup calls (event destroy, module unload) on purpose.
-    flags += ["-D__HIP_PLATFORM_AMD__", "-Wno-unused-value"]
+    flags += ["-D__HIP_PLATFORM_AMD__"]
     return flags
 
 
@@ -460,8 +458,7 @@ def _get_hip_include_lib() -> Tuple[List[Path], Path]:
 
 def _add_hip_kernel_flags(build_meta):
     build_meta.add_public_cflags("clang++", *_get_hip_device_cflags())
-    build_meta.add_public_cflags("g++", "-D__HIP_PLATFORM_AMD__",
-                                 "-Wno-unused-result")
+    build_meta.add_public_cflags("g++", "-D__HIP_PLATFORM_AMD__")
     build_meta.add_public_cflags("cl", "/D__HIP_PLATFORM_AMD__")
 
 
@@ -551,8 +548,7 @@ class TensorViewCompileLinkFlags(pccm.Class):
             # classes that don't depend on the kernel flag classes.
             self.build_meta.add_global_includes(*_get_hip_include_lib()[0])
             self.build_meta.add_global_cflags("clang++", *_get_hip_device_cflags())
-            self.build_meta.add_global_cflags("g++", "-D__HIP_PLATFORM_AMD__",
-                                              "-Wno-unused-result")
+            self.build_meta.add_global_cflags("g++", "-D__HIP_PLATFORM_AMD__")
             self.build_meta.add_global_cflags("cl", "/D__HIP_PLATFORM_AMD__")
 
 class TensorViewImplFlags(pccm.Class):
