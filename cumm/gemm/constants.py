@@ -13,11 +13,20 @@
 # limitations under the License.
 import enum 
 
+from cumm.constants import CUMM_HIP_BUILD
+
 
 WARP_SIZE = 32
 OPTIM_ACCESS = 16
 OPTIM_ACCESS_BITS = OPTIM_ACCESS * 8
 SMEM_BANK_SIZE_BITS = 128 * 8
+
+def kernel_body_guard(arch_num: int) -> str:
+    """preprocessor condition around generated kernel bodies."""
+    if CUMM_HIP_BUILD:
+        return "defined(__HIP_DEVICE_COMPILE__)"
+    return f"defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= {arch_num})"
+
 
 class NVRTCConstants:
     SIZEOF_KEY = "kSizeOfParams"
