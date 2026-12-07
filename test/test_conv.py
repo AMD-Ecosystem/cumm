@@ -340,3 +340,76 @@ def test_sparse_conv(simt_lib):
                                        err_msg=str(bwd))
             count += 1
     assert count > 0
+
+
+@pytest.mark.parametrize("mode_name", ["ConstantMemory", "KernelAndCPU"])
+def test_sparse_conv_nvrtc(simt_lib, mode_name):
+    """the sparse forward kernel compiled at run time (NVRTC or hipRTC)."""
+    from cumm import tensorview as tv
+    from cumm.conv.bases import ConvOpType
+    from cumm.conv.main import gen_gemm_kernels
+    from cumm.gemm.constants import NVRTCConstants, NVRTCMode
+    from cumm.nvrtc import CummNVRTCModule
+    mode = NVRTCMode[mode_name]
+    params = [p for p in simt_conv_params()
+              if p.mask_sparse and p.op_type == ConvOpType.kForward and
+              p.dtype_a.shortcut() == "f32"][0]
+    ker = gen_gemm_kernels(params, nvrtc_mode=mode)
+    ker.namespace = "rtc_conv"
+    custom_names = []
+    if mode == NVRTCMode.ConstantMemory:
+        custom_names = [f"&rtc_conv::{NVRTCConstants.CONSTANT_PARAM_KEY}"]
+    mod = CummNVRTCModule([ker], custom_names=custom_names)
+    mod.load()
+    desp = [d for d in simt_lib.get_all_conv_algo_desp()
+            if str(d) == ker.get_algo_name()][0]
+    rng = np.random.default_rng(5)
+    num_points = 2000
+    pair = _subm_pairs(rng, num_points, 20, SPARSE_NDIM)
+    kv = pair.shape[0]
+    mask = _masks(pair)
+    argsort = np.argsort(mask, kind="stable")[::-1].astype(np.int32).copy()
+    mask = mask[argsort]
+    c, k = 32, 64
+    x = rng.uniform(-1, 1, size=[num_points, c]).astype(np.float32)
+    w = rng.uniform(-1, 1, size=[k, kv, c]).astype(np.float32)
+    ref = np.zeros([num_points, k])
+    for kk in range(kv):
+        valid = pair[kk] >= 0
+        ref[valid] += x[pair[kk][valid]].astype(np.float64) @ w[:, kk].T.astype(np.float64)
+    x_tv = tv.from_numpy(x).cuda()
+    w_tv = tv.from_numpy(w).cuda()
+    o_tv = tv.zeros([num_points, k], tv.float32, 0)
+    pair_tv = tv.from_numpy(pair).cuda()
+    mask_tv = tv.from_numpy(mask).cuda()
+    argsort_tv = tv.from_numpy(argsort).cuda()
+    mask_out = tv.zeros([(num_points + desp.tile_shape[0] - 1) // desp.tile_shape[0]],
+                        tv.uint32, 0)
+    p = tv.gemm.ConvParams(SPARSE_NDIM, desp.op_type)
+    p.conv_algo_desp = desp
+    p.input, p.weight, p.output = x_tv, w_tv, o_tv
+    p.mask, p.mask_argsort, p.indices = mask_tv, argsort_tv, pair_tv
+    p.mask_output = mask_out
+    p.mask_filter = 0xffffffff
+    p.mask_width = desp.tile_shape[0]
+    p.beta = 0.0
+    nv = tv.gemm.NVRTCParams()
+    nv.cumodule = mod.get_cpp_object()
+    nv.mode = mode.value
+    nv.num_threads = ker.num_threads
+    nv.smem_size = ker.smem_size
+    nv.kernel_name = mod.get_lowered_name("rtc_conv::conv_kernel")
+    nv.init_kernel_name = mod.get_lowered_name("rtc_conv::nvrtc_kernel_cpu_out")
+    nv.param_size = mod.const_values[f"rtc_conv::{NVRTCConstants.SIZEOF_KEY}"]
+    nv.param_storage = tv.empty([nv.param_size], tv.uint8, 0)
+    if mode == NVRTCMode.KernelAndCPU:
+        nv.param_storage_cpu = tv.empty([nv.param_size], tv.uint8, -1,
+                                        pinned=True)
+    else:
+        nv.constant_name = mod.get_lowered_name(
+            f"&rtc_conv::{NVRTCConstants.CONSTANT_PARAM_KEY}")
+    p.nvrtc_params = nv
+    tv.gemm.run_nvrtc_conv_kernel(p)
+    np.testing.assert_allclose(o_tv.cpu().numpy().astype(np.float64), ref,
+                               rtol=0,
+                               atol=_atol(desp, c * kv, np.abs(ref).max()))

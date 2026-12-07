@@ -238,7 +238,7 @@ public:
       return cubin_;
     }
 #if defined(TV_HARDWARE_ACC_CUDA)
-#if (CUDA_VERSION < 11000)
+#if (CUDA_VERSION < 11000) && !defined(__HIP_PLATFORM_AMD__)
     TV_THROW_RT_ERR("cubin not implemented for CUDA < 11");
 #else 
     if (prog_ == nullptr) {
