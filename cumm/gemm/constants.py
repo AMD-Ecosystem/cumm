@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import enum 
+from typing import Optional
 
 from cumm.constants import CUMM_HIP_BUILD
 
@@ -21,9 +22,13 @@ OPTIM_ACCESS = 16
 OPTIM_ACCESS_BITS = OPTIM_ACCESS * 8
 SMEM_BANK_SIZE_BITS = 128 * 8
 
-def kernel_body_guard(arch_num: int) -> str:
-    """preprocessor condition around generated kernel bodies."""
+def kernel_body_guard(arch_num: int, device_guard: Optional[str] = None) -> str:
+    """preprocessor condition around generated kernel bodies. device_guard
+    limits a HIP kernel to the targets its instructions exist on.
+    """
     if CUMM_HIP_BUILD:
+        if device_guard:
+            return f"defined(__HIP_DEVICE_COMPILE__) && ({device_guard})"
         return "defined(__HIP_DEVICE_COMPILE__)"
     return f"defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= {arch_num})"
 

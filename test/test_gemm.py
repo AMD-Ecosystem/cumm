@@ -54,9 +54,11 @@ def build_gemm_module(params, name: str):
     from cumm.common import get_hip_build_kwargs
     from cumm.gemm.main import GemmMainUnitTest
     cu = GemmMainUnitTest(params)
-    cu.namespace = "cumm.gemm.main"
+    # a namespace per module: pybind11 refuses two modules binding the same
+    # C++ type in one process.
+    cu.namespace = f"gemm_test.{name}"
     build_dir = _BUILD_ROOT / name
-    return pccm.builder.build_pybind([cu],
+    lib = pccm.builder.build_pybind([cu],
                                      build_dir / name,
                                      build_dir=build_dir / "build",
                                      pybind_file_suffix=".cc",
@@ -64,13 +66,50 @@ def build_gemm_module(params, name: str):
                                      disable_anno=True,
                                      std="c++17",
                                      **get_hip_build_kwargs())
+    return getattr(lib.gemm_test, name).GemmMainUnitTest
 
 
 @pytest.fixture(scope="module")
 def simt_lib():
     params = _simt_params()
     lib = build_gemm_module(params, "gemm_simt")
-    return lib.cumm.gemm.main.GemmMainUnitTest, params
+    return lib, params
+
+
+def bf16_round(x: np.ndarray) -> np.ndarray:
+    """round float32 values to the nearest bfloat16 (ties to even)."""
+    u = x.astype(np.float32).view(np.uint32).astype(np.uint64)
+    u = ((u + 0x7fff + ((u >> 16) & 1)) >> 16) << 16
+    return u.astype(np.uint32).view(np.float32)
+
+
+def to_tv(x: np.ndarray, dtype):
+    """device tensor of dtype from a numpy array (bfloat16 from float32
+    values already representable in bfloat16)."""
+    from cumm import dtypes
+    from cumm import tensorview as tv
+    if dtype == dtypes.bfloat16:
+        bits = (x.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+        return tv.from_numpy(bits).type_view(tv.bfloat16).cuda()
+    return tv.from_numpy(x).cuda()
+
+
+def from_tv(ten, dtype) -> np.ndarray:
+    from cumm import dtypes
+    from cumm import tensorview as tv
+    if dtype == dtypes.bfloat16:
+        bits = ten.cpu().type_view(tv.uint16).numpy()
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+    return ten.cpu().numpy()
+
+
+def _eps(dtype):
+    from cumm import dtypes
+    if dtype == dtypes.float16:
+        return 2.0**-11
+    if dtype == dtypes.bfloat16:
+        return 2.0**-8
+    return 2.0**-24
 
 
 def _atol(dtype_c, dtype_acc, k, scale):
@@ -79,9 +118,7 @@ def _atol(dtype_c, dtype_acc, k, scale):
     """
     from cumm import dtypes
     scale = max(1.0, scale)
-    eps_acc = 2.0**-11 if dtype_acc == dtypes.float16 else 2.0**-24
-    eps_c = 2.0**-11 if dtype_c == dtypes.float16 else 2.0**-24
-    return scale * (4 * eps_acc * np.sqrt(k) + 2 * eps_c)
+    return scale * (4 * _eps(dtype_acc) * np.sqrt(k) + 2 * _eps(dtype_c))
 
 
 def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0):
@@ -91,13 +128,17 @@ def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0):
     dta = dtypes.get_dtype_from_tvdtype(desp.dtype_a)
     dtc = dtypes.get_dtype_from_tvdtype(desp.dtype_c)
     dtacc = dtypes.get_dtype_from_tvdtype(desp.dacc)
-    npa = dtypes.get_npdtype(dta)
-    npc = dtypes.get_npdtype(dtc)
+    dtb = dtypes.get_dtype_from_tvdtype(desp.dtype_b)
+    npa = np.float32 if dta == dtypes.bfloat16 else dtypes.get_npdtype(dta)
+    npc = np.float32 if dtc == dtypes.bfloat16 else dtypes.get_npdtype(dtc)
     shuffle = desp.shuffle_type
     ShuffleStrideType = tv.gemm.ShuffleStrideType
     if dta == dtypes.int8:
         def gen(shape):
             return rng.integers(-2, 3, size=shape).astype(np.int8)
+    elif dta == dtypes.bfloat16:
+        def gen(shape):
+            return bf16_round(rng.uniform(-1, 1, size=shape))
     else:
         def gen(shape):
             return rng.uniform(-1, 1, size=shape).astype(npa)
@@ -139,9 +180,9 @@ def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0):
         ref = am.astype(np.float64) @ bm.astype(np.float64)
         c = np.zeros([m, n], dtype=npc)
     keep += [a, b, c]
-    a_tv = tv.from_numpy(a).cuda()
-    b_tv = tv.from_numpy(b).cuda()
-    c_tv = tv.from_numpy(c).cuda()
+    a_tv = to_tv(a, dta)
+    b_tv = to_tv(b, dtb)
+    c_tv = to_tv(c, dtc)
     params.a = a_tv
     params.b = b_tv
     params.c = c_tv
@@ -150,7 +191,7 @@ def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0):
         params.workspace = tv.zeros([ws], tv.uint8, 0)
     lib.matmul2(params)
     lib.device_synchronize()
-    out = c_tv.cpu().numpy().astype(np.float64)
+    out = from_tv(c_tv, dtc).astype(np.float64)
     if dta == dtypes.int8:
         atol = 0
     else:
@@ -182,3 +223,60 @@ def test_simt_split_k(simt_lib):
         run_gemm_case(lib, desp, 200, 136, 1024, split_k_slices=4)
         count += 1
     assert count > 0
+
+
+def _device_algos():
+    from cumm import tensorview as tv
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.gemm.algospec.core import get_available_algo_str_from_gfx
+    if not CUMM_HIP_BUILD:
+        return []
+    return get_available_algo_str_from_gfx(tv.get_device_arch())
+
+
+def _matrix_params(algo):
+    from cumm.gemm import kernel
+    from cumm.gemm.algospec.core import TensorOp
+    from cumm.gemm.main import (GemmAlgoParams, gen_gemm_params,
+                                gen_shuffle_params)
+    top = TensorOp((16, 16, 16))
+    res = []
+    for ds in ["f16,f16,f16,f32,f32", "f16,f16,f32,f32,f32",
+               "bf16,bf16,bf16,f32,f32", "bf16,bf16,f32,f32,f32"]:
+        res += gen_gemm_params((64, 64, 32), (32, 32, 32), 2, ds, algo, top)
+    res += gen_gemm_params((128, 128, 32), (64, 64, 32), 2,
+                           "f16,f16,f16,f32,f32", algo, top)
+    res += gen_gemm_params((128, 64, 32), (64, 32, 32), 2,
+                           "bf16,bf16,bf16,f32,f32", algo, top)
+    for ta in [False, True]:
+        res.append(
+            GemmAlgoParams((64, 64, 32), (32, 32, 32), 2,
+                           "f16,f16,f16,f32,f32", ta, False, False, algo, top,
+                           splitk_serial=True))
+    res += gen_shuffle_params((64, 64, 32), (32, 32, 32),
+                              ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"],
+                              2, algo, top)
+    return res
+
+
+@pytest.mark.parametrize("algo_name", ["AmdMfma"])
+def test_matrix_instruction_kernels(algo_name):
+    """the AMD matrix-instruction family the device supports."""
+    from cumm.gemm import kernel
+    if algo_name not in _device_algos():
+        pytest.skip(f"device has no {algo_name}")
+    algo = kernel.GemmAlgo(algo_name)
+    lib = build_gemm_module(_matrix_params(algo),
+                            f"gemm_{algo_name.lower()}")
+    desps = lib.get_all_algo_desp()
+    assert len(desps) > 0
+    for desp in desps:
+        count = 0
+        for m, n, k in [(136, 72, 96), (1000, 136, 264)]:
+            if not desp.supported(m, n, k):
+                continue
+            run_gemm_case(lib, desp, m, n, k)
+            count += 1
+        assert count > 0, str(desp)
+        if desp.split_k_serial:
+            run_gemm_case(lib, desp, 200, 136, 1024, split_k_slices=4)

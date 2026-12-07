@@ -56,9 +56,9 @@ def build_conv_module(params, name: str):
     from cumm.common import get_hip_build_kwargs
     from cumm.conv.main import ConvMainUnitTest
     cu = ConvMainUnitTest(params)
-    cu.namespace = "cumm.conv.main"
+    cu.namespace = f"conv_test.{name}"
     build_dir = _BUILD_ROOT / name
-    return pccm.builder.build_pybind([cu],
+    lib = pccm.builder.build_pybind([cu],
                                      build_dir / name,
                                      build_dir=build_dir / "build",
                                      pybind_file_suffix=".cc",
@@ -66,12 +66,12 @@ def build_conv_module(params, name: str):
                                      disable_anno=True,
                                      std="c++17",
                                      **get_hip_build_kwargs())
+    return getattr(lib.conv_test, name).ConvMainUnitTest
 
 
 @pytest.fixture(scope="module")
 def simt_lib():
-    lib = build_conv_module(simt_conv_params(), "conv_simt")
-    return lib.cumm.conv.main.ConvMainUnitTest
+    return build_conv_module(simt_conv_params(), "conv_simt")
 
 
 def _atol(desp, k, scale):
