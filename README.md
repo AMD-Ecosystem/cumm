@@ -85,12 +85,19 @@ It's recommend to build Linux packages in [official build docker](https://github
 
 ### Build for AMD GPUs (ROCm)
 
-cumm builds for ROCm on Linux when ```nvcc``` isn't found and a ROCm installation is: the ROCm SDK installed from pip (```rocm[libraries,devel]```, see [TheRock releases](https://github.com/ROCm/TheRock/blob/main/RELEASES.md)), ```ROCM_PATH```, or ```/opt/rocm```. Set ```CUMM_ROCM=1``` to build for ROCm on a machine that also has CUDA, or ```CUMM_ROCM=0``` to build CPU-only on a ROCm machine. Kernels are built for the GPUs of the build machine; set ```CUMM_HIP_ARCH_LIST``` (for example ```gfx942```, ```gfx90a;gfx942;gfx1100``` or ```all```) to choose the targets. fp16 and bf16 GEMM and convolution kernels use the matrix instructions of CDNA GPUs (gfx90a, gfx942, gfx950, algorithm ```AmdMfma```); the SIMT kernels cover the other types and GPUs. Runtime-compiled kernels (hipRTC) need the system C++ standard library headers, which build-essential installs.
+cumm builds for ROCm on Linux when ```nvcc``` isn't found and a ROCm installation is: the ROCm SDK installed from pip (```rocm[libraries,devel]```, see [TheRock releases](https://github.com/ROCm/TheRock/blob/main/RELEASES.md)), ```ROCM_PATH```, or ```/opt/rocm```. Set ```CUMM_ROCM=1``` to build for ROCm on a machine that also has CUDA, or ```CUMM_ROCM=0``` to build CPU-only on a ROCm machine. Kernels are built for the GPUs of the build machine; set ```CUMM_HIP_ARCH_LIST``` (for example ```gfx942```, ```gfx90a;gfx942;gfx1100``` or ```all```) to choose the targets. Runtime-compiled kernels (hipRTC) need the system C++ standard library headers, which build-essential installs.
+
+fp16 and bf16 GEMM and convolution kernels (fp32 accumulation) have two families that use AMD matrix instructions; the SIMT kernels cover the other types and GPUs:
+
+* ```AmdMfma```, for CDNA GPUs (gfx90a, gfx942, gfx950). Tested on gfx942; built, not run, for gfx90a and gfx950.
+* ```AmdWmma```, for RDNA3 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153, gfx1200, gfx1201). Built, not yet run on an RDNA GPU. Other targets, such as gfx1250, don't have these instructions and get the SIMT kernels only.
+
+On ROCm, choose kernels with ```cumm.gemm.algospec.core.get_available_algo_str_from_gfx(tv.get_device_arch())```: the major/minor numbers HIP reports are shared by several gfx targets.
 
 #### Linux, development (JIT)
 
 0. uninstall cumm installed by pip. you must ensure no "cumm" exists in ```pip list | grep cumm```
-1. install build-essential, install the ROCm SDK: ```pip install "rocm[libraries,devel]"``` from the ROCm package index
+1. install build-essential, install the ROCm SDK and the device package of each GPU target from the ROCm package index, for example ```pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel]==10.2.*" rocm-sdk-device-gfx942```
 2. ```git clone https://github.com/FindDefinition/cumm```, ```cd ./cumm```, ```pip install -e .```
 3. in python, ```import cumm``` and wait for build finish.
 
@@ -98,8 +105,9 @@ cumm builds for ROCm on Linux when ```nvcc``` isn't found and a ROCm installatio
 
 1. install build-essential, install the ROCm SDK as above
 2. run ```export CUMM_DISABLE_JIT="1"``` and ```export CUMM_HIP_ARCH_LIST="gfx90a;gfx942;gfx950;gfx1100;gfx1201"```
-3. optionally, run ```export CUMM_ROCM_VERSION="10.2"```; the wheel is then named ```cumm-rocm10``` instead of ```cumm```
-4. run ```python setup.py bdist_wheel```+```pip install dists/xxx.whl```
+3. run ```python setup.py bdist_wheel```+```pip install dists/xxx.whl```
+
+A ROCm build is named after the ROCm major and minor version it was built with, for example ```cumm-rocm102``` for ROCm 10.2. When the ROCm SDK is installed from pip, importing a ROCm wheel loads its HIP runtime and checks that its version is the one the wheel was built with.
 
 GPU tests: ```pip install pytest```, ```pytest test/test_gemm.py test/test_conv.py test/test_tensorview_gpu.py test/test_nvrtc_gemm.py```
 
