@@ -69,7 +69,7 @@ def build_gemm_module(params, name: str):
 @pytest.fixture(scope="module")
 def simt_lib():
     params = _simt_params()
-    lib = build_gemm_module(params, "simt")
+    lib = build_gemm_module(params, "gemm_simt")
     return lib.cumm.gemm.main.GemmMainUnitTest, params
 
 

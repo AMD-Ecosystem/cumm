@@ -26,7 +26,7 @@ from cumm import tensorview as tv
 from cumm.common import (GemmBasic, GemmBasicKernel, GemmKernelFlags, TensorView,
                          TensorViewKernel, TensorViewNVRTC,
                          TensorViewNVRTCKernel)
-from cumm.constants import CUMM_MAXIMUM_NVRTC_CONV_NDIM
+from cumm.constants import CUMM_HIP_BUILD, CUMM_MAXIMUM_NVRTC_CONV_NDIM
 from cumm.conv import input_iters
 from cumm.conv.algospec import get_algo_spec
 from cumm.conv.bases import (LAYOUT_TYPES, ConvIterAlgo,
@@ -407,8 +407,11 @@ class ConvParams(pccm.ParameterizedClass):
                 #     f"TV_ASSERT_RT_ERR(problem.C % {self.tile_shape[1]} == 0, \"error\");"
                 # )
             else:
+                # the check throws, so keep it out of every device pass
+                # (this constructor is host and device).
+                no_device_guard = " && !defined(__HIP_DEVICE_COMPILE__)" if CUMM_HIP_BUILD else ""
                 code.raw(f"""
-                #if !defined(__CUDACC_RTC__) && !defined(__NVCC__)
+                #if !defined(__CUDACC_RTC__) && !defined(__NVCC__){no_device_guard}
                 TV_ASSERT_INVALID_ARG(gemm_k_iterations % problem.kernel_volume == 0, \"error\");
                 #endif
                 """)
