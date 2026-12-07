@@ -15,7 +15,8 @@ import numpy as np
 import pytest
 
 from cumm.constants import CUMM_CPU_ONLY_BUILD
-from gpu_utils import from_tv, gen_data, rounding_atol, to_tv, zeros_tv
+from gpu_utils import (assert_rounded_output, from_tv, gen_data,
+                       rounding_atol, to_tv, zeros_tv)
 
 pytestmark = pytest.mark.skipif(CUMM_CPU_ONLY_BUILD,
                                 reason="needs a GPU build of cumm")
@@ -56,7 +57,7 @@ def simt_conv_params():
 
 def matrix_conv_params(algo):
     from cumm.conv.bases import NHWC, ConvIterAlgo
-    from cumm.conv.main import (ConvFwdAndBwdInput, gen_gemm_params,
+    from cumm.conv.main import (ConvFwd, ConvFwdAndBwdInput, gen_gemm_params,
                                 gen_spwgrad_params)
     from cumm.gemm.algospec.core import TensorOp
     top = TensorOp((16, 16, 16))
@@ -64,6 +65,9 @@ def matrix_conv_params(algo):
     res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32), 2,
                            ConvIterAlgo.Optimized, 2,
                            ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"],
+                           NHWC, NHWC, NHWC, algo, top)
+    res += gen_gemm_params(ConvFwd, (64, 64, 32), (32, 32, 32), 2,
+                           ConvIterAlgo.Optimized, 2, ["f16,f16,f32,f32,f32"],
                            NHWC, NHWC, NHWC, algo, top)
     for ds in ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"]:
         res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32),
@@ -131,8 +135,8 @@ def _dtypes(desp):
     return abc[1], abc[2], abc[0], acc
 
 
-def _atol(desp, red, ref):
-    """tolerance for the tensor a conv desp writes."""
+def _written(desp):
+    """dtypes of the tensor a conv desp writes and of its accumulator."""
     from cumm.conv.bases import ConvOpType
     di, dw, do, acc = _dtypes(desp)
     written = {
@@ -140,7 +144,19 @@ def _atol(desp, red, ref):
         ConvOpType.kBackwardInput: di,
         ConvOpType.kBackwardWeight: dw
     }[_op(desp)]
-    return rounding_atol(written, acc, red, np.abs(ref).max())
+    return written, acc
+
+
+def _check(desp, out, red, ref):
+    """compare the tensor a conv desp wrote with the fp64 reference."""
+    from cumm import dtypes
+    written, acc = _written(desp)
+    atol = rounding_atol(written, acc, red, np.abs(ref).max())
+    np.testing.assert_allclose(out, ref, rtol=0, atol=atol,
+                               err_msg=str(desp))
+    if (written in (dtypes.float16, dtypes.bfloat16)
+            and acc == dtypes.float32):
+        assert_rounded_output(out, ref, written, acc, red, str(desp))
 
 
 def _window_slices(kidx, dil, stride, out_dims):
@@ -202,8 +218,7 @@ def run_dense_case(lib, desp, n, spatial, c, k, ksize, pad, stride, dil, seed):
         red = k * int(np.prod(ksize))
     lib.implicit_gemm2(params)
     out = from_tv(res_tv, res_dtype).astype(np.float64)
-    np.testing.assert_allclose(out, ref, rtol=0, atol=_atol(desp, red, ref),
-                               err_msg=str(desp))
+    _check(desp, out, red, ref)
 
 
 def run_dense_all(lib):
@@ -303,10 +318,7 @@ def run_sparse_case(lib, fwd, bwd, wgrad, pair, c, k, seed):
     p.mask_width = mask_width
     p.beta = 0.0
     lib.implicit_gemm2(p)
-    np.testing.assert_allclose(from_tv(o_tv, do).astype(np.float64),
-                               ref_fwd, rtol=0,
-                               atol=_atol(fwd, c * kv, ref_fwd),
-                               err_msg=str(fwd))
+    _check(fwd, from_tv(o_tv, do).astype(np.float64), c * kv, ref_fwd)
 
     dw_tv = zeros_tv([k, kv, c], dw)
     p = tv.gemm.ConvParams(SPARSE_NDIM, wgrad.op_type)
@@ -318,10 +330,7 @@ def run_sparse_case(lib, fwd, bwd, wgrad, pair, c, k, seed):
     p.split_k_slices = 1
     p.beta = 0.0
     lib.implicit_gemm2(p)
-    np.testing.assert_allclose(from_tv(dw_tv, dw).astype(np.float64),
-                               ref_dw, rtol=0,
-                               atol=_atol(wgrad, num_points, ref_dw),
-                               err_msg=str(wgrad))
+    _check(wgrad, from_tv(dw_tv, dw).astype(np.float64), num_points, ref_dw)
 
     mask_bwd, argsort_bwd = _sorted_masks(pair_bwd)
     dx_tv = zeros_tv([num_points, c], di)
@@ -335,10 +344,7 @@ def run_sparse_case(lib, fwd, bwd, wgrad, pair, c, k, seed):
     p.reverse_mask = False
     p.beta = 0.0
     lib.implicit_gemm2(p)
-    np.testing.assert_allclose(from_tv(dx_tv, di).astype(np.float64),
-                               ref_dx, rtol=0,
-                               atol=_atol(bwd, k * kv, ref_dx),
-                               err_msg=str(bwd))
+    _check(bwd, from_tv(dx_tv, di).astype(np.float64), k * kv, ref_dx)
 
 
 def run_sparse_all(lib, channels):
@@ -441,5 +447,54 @@ def test_sparse_conv_nvrtc(simt_lib, mode_name):
             f"&rtc_conv::{NVRTCConstants.CONSTANT_PARAM_KEY}")
     p.nvrtc_params = nv
     tv.gemm.run_nvrtc_conv_kernel(p)
-    np.testing.assert_allclose(o_tv.cpu().numpy().astype(np.float64), ref,
-                               rtol=0, atol=_atol(desp, c * kv, ref))
+    _check(desp, o_tv.cpu().numpy().astype(np.float64), c * kv, ref)
+
+
+def test_int8_inference_conv():
+    """int8 forward conv with the per-channel scale and bias epilogue: the
+    results round to nearest even and saturate. The scalar epilogue clamps
+    with fmaxf/fminf before converting, so a NaN scale gives -128, as on
+    CUDA."""
+    from cumm import tensorview as tv
+    from cumm.conv.bases import NHWC, ConvIterAlgo
+    from cumm.conv.main import ConvFwd, gen_gemm_params
+    from cumm.gemm.algospec.core import GemmAlgo
+    params = gen_gemm_params(ConvFwd, (64, 64, 32), (32, 32, 32), 2,
+                             ConvIterAlgo.Optimized, 2, "s8,s8,s8,s32,f32",
+                             NHWC, NHWC, NHWC, GemmAlgo.SimtDP4A, None,
+                             int8_inference=True)
+    lib = build_conv_module(params, "conv_int8")
+    rng = np.random.default_rng(0)
+    n, spatial, c, k, ksize = 1, [9, 11], 32, 64, [3, 3]
+    x = rng.integers(-8, 9, size=[n, *spatial, c]).astype(np.int8)
+    w = rng.integers(-8, 9, size=[k, *ksize, c]).astype(np.int8)
+    # exact in fp32, so the rounding of the reference is the kernel's
+    scale = rng.choice([0.0625, 0.125, 0.25, 0.5], size=[k]).astype(np.float32)
+    scale[5] = np.nan
+    bias = (rng.integers(-80, 81, size=[k]) * 0.25).astype(np.float32)
+    xp = np.pad(x.astype(np.int64), [(0, 0), (1, 1), (1, 1), (0, 0)])
+    acc = np.zeros([n, *spatial, k], np.int64)
+    for kidx in np.ndindex(*ksize):
+        acc += xp[_window_slices(kidx, [1, 1], [1, 1], spatial)] @ w[
+            (slice(None), *kidx, slice(None))].astype(np.int64).T
+    val = acc.astype(np.float32) * scale + bias
+    ref = np.rint(np.fmin(np.fmax(val, -128), 127))
+    count = 0
+    for desp in lib.get_all_conv_algo_desp():
+        if not desp.supported(n * int(np.prod(spatial)), k, c, c, k, -1):
+            continue
+        out = tv.zeros([n, *spatial, k], tv.int8, 0)
+        p = tv.gemm.ConvParams(2, desp.op_type)
+        p.conv_algo_desp = desp
+        p.padding, p.stride, p.dilation = [1, 1], [1, 1], [1, 1]
+        p.input, p.weight, p.output = tv.from_numpy(x).cuda(), tv.from_numpy(
+            w).cuda(), out
+        p.bias = tv.from_numpy(bias).cuda()
+        p.scale = tv.from_numpy(scale).cuda()
+        p.alpha = 1.0
+        p.beta = 0.0
+        p.split_k_slices = 1
+        lib.implicit_gemm2(p)
+        np.testing.assert_array_equal(out.cpu().numpy(), ref, err_msg=str(desp))
+        count += 1
+    assert count > 0

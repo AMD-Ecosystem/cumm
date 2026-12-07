@@ -63,3 +63,39 @@ def rounding_atol(dtype_out, dtype_acc, k, scale) -> float:
     scale = max(1.0, scale)
     return scale * (4 * rounding_eps(dtype_acc) * np.sqrt(k) +
                     2 * rounding_eps(dtype_out))
+
+
+def round_to(x: np.ndarray, dtype) -> np.ndarray:
+    """values of x rounded to dtype (to nearest, ties to even), as float64."""
+    from cumm import dtypes
+    if dtype == dtypes.bfloat16:
+        return bf16_round(x).astype(np.float64)
+    return x.astype(dtypes.get_npdtype(dtype)).astype(np.float64)
+
+
+def assert_rounded_output(out, ref, dtype_out, dtype_acc, k, err_msg=""):
+    """an fp16/bf16 output written from an fp32 accumulator must be the
+    reference rounded to nearest even. Away from rounding boundaries the
+    accumulator's own error doesn't matter, so nearly every element must be
+    exact and none may be more than 1 ulp away. Truncation or an
+    accumulator rounded to fp16/bf16 per step fails the first condition."""
+    from cumm import dtypes
+    assert dtype_out in (dtypes.float16, dtypes.bfloat16)
+    assert dtype_acc == dtypes.float32
+    expected = round_to(ref, dtype_out)
+    if dtype_out == dtypes.float16:
+        ulp = np.spacing(np.abs(expected).astype(np.float16)).astype(np.float64)
+    else:
+        ulp = np.spacing(np.abs(expected).astype(np.float32)).astype(
+            np.float64) * 2.0**16
+    acc_err = 4 * rounding_eps(dtype_acc) * np.sqrt(k) * max(
+        1.0, np.abs(ref).max())
+    diff = np.abs(out - expected)
+    worst = np.argmax(diff - ulp)
+    assert np.all(diff <= ulp + acc_err), (
+        f"{err_msg}: {out.flat[worst]} vs rounded reference "
+        f"{expected.flat[worst]} (ref {ref.flat[worst]})")
+    mismatch = np.mean(out != expected)
+    assert mismatch <= 0.05, (
+        f"{err_msg}: {mismatch:.1%} of the outputs differ from the reference "
+        "rounded to nearest even")
