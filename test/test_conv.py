@@ -364,7 +364,7 @@ def test_sparse_conv(simt_lib):
     run_sparse_all(simt_lib, [(32, 64), (48, 40)])
 
 
-@pytest.mark.parametrize("algo_name", ["AmdMfma"])
+@pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
 def test_matrix_instruction_conv(algo_name):
     from cumm.gemm.algospec.core import GemmAlgo
     if algo_name not in _device_algos():

@@ -215,7 +215,7 @@ def _matrix_params(algo):
     return res
 
 
-@pytest.mark.parametrize("algo_name", ["AmdMfma"])
+@pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
 def test_matrix_instruction_kernels(algo_name):
     """the AMD matrix-instruction family the device supports."""
     from cumm.gemm import kernel

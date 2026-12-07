@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GEMM kernels on AMD matrix instructions (MFMA on CDNA).
+"""GEMM kernels on AMD matrix instructions (MFMA on CDNA, WMMA on RDNA).
 
 A warp is one wavefront. Each warp computes its warp tile as 16x16 blocks;
 the block-level pipeline, the global memory iterators and the epilogue
@@ -25,10 +25,28 @@ from cumm.gemm.wmma.amd import WarpMmaAmd
 
 from .core import GemmAlgo, ShuffleStrideType, TensorOp
 
+_RDNA_ROW_BASE = """
+#if defined(__GFX12__)
+int row_base = 8 * ((lane % 32) / 16);
+#else
+int row_base = (lane % 32) / 16;
+#endif
+"""
+_RDNA_ROW_STEP = """
+#if defined(__GFX12__)
+constexpr int kRowStep = 1;
+#else
+constexpr int kRowStep = 2;
+#endif
+"""
+
 _FAMILY_INFO = {
     # algo: (family, warp size, rows a lane holds per 16x16 D block,
-    #        row of the lane's first D element, row step)
-    GemmAlgo.AmdMfma: ("mfma", 64, 4, "4 * (lane / 16)", 1),
+    #        C++ defining the lane's first D row, C++ defining the row step)
+    GemmAlgo.AmdMfma: ("mfma", 64, 4, "int row_base = 4 * (lane / 16);",
+                       "constexpr int kRowStep = 1;"),
+    # gfx11 holds D rows 2e + l / 16, gfx12 rows 8 * (l / 16) + e
+    GemmAlgo.AmdWmma: ("wmma", 32, 8, _RDNA_ROW_BASE, _RDNA_ROW_STEP),
 }
 
 
@@ -149,12 +167,13 @@ class MmaAmd(bases.Mma):
                                             trans_b, tile_shape[1], tile_k,
                                             num_stage)
         wm = self._warp_mma
+        rdna = family == "wmma"
         self._warp_iter_a = AmdWarpIterator(dtype_a, warp_tile_shape[0],
                                             tile_k, num_stage, wm.inst_k,
-                                            wm.kpack)
+                                            wm.kpack, rdna)
         self._warp_iter_b = AmdWarpIterator(dtype_b, warp_tile_shape[1],
                                             tile_k, num_stage, wm.inst_k,
-                                            wm.kpack)
+                                            wm.kpack, rdna)
         # the shared memory storage is sized as (K * stages) x (rows + pad);
         # choose pad so it holds rows x (K * stages + K padding).
         k_total = tile_k * num_stage

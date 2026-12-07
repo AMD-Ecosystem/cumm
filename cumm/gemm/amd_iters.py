@@ -136,10 +136,17 @@ class AmdWarpIterator(bases.GemmWarpIterator):
     instructions (lanes beyond 16 * inst_k / kpack repeat the first ones).
     """
     def __init__(self, dtype: dtypes.DType, warp_rows: int, tile_k: int,
-                 num_stage: int, inst_k: int, kpack: int):
+                 num_stage: int, inst_k: int, kpack: int,
+                 rdna_layouts: bool = False):
         self.warp_rows = warp_rows
         self.inst_k = inst_k
         self.kpack = kpack
+        # RDNA WMMA: gfx11 lanes hold all 16 K values of their row (lanes
+        # 16-31 repeat lanes 0-15), gfx12 lanes hold 8 (K = 8 * (l / 16)).
+        # The fragment has room for 16 per block; gfx12 uses the first 8.
+        self.rdna_layouts = rdna_layouts
+        if rdna_layouts:
+            assert kpack == 16 and inst_k == 16 and dtype.itemsize() == 2
         self.num_blocks = warp_rows // 16
         assert warp_rows % 16 == 0 and tile_k % inst_k == 0
         element_count = self.num_blocks * kpack
@@ -154,12 +161,23 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         code = pccm.code()
         code.arg("ptr", self.pointer)
         code.arg("warp_idx_k,warp_idx_residual,lane_idx", "int")
-        k_lanes = 16 * self.inst_k // self.kpack
-        code.raw(f"""
-        int lane = lane_idx % {k_lanes};
-        pointer_ = ptr + (warp_idx_residual * {self.warp_rows} + lane % 16) * {self.ld} +
-            (lane / 16) * {self.kpack};
-        """)
+        if self.rdna_layouts:
+            code.raw(f"""
+            #if defined(__GFX12__)
+            int k_offset = ((lane_idx % 32) / 16) * 8;
+            #else
+            int k_offset = 0;
+            #endif
+            pointer_ = ptr + (warp_idx_residual * {self.warp_rows} + lane_idx % 16) * {self.ld} +
+                k_offset;
+            """)
+        else:
+            k_lanes = 16 * self.inst_k // self.kpack
+            code.raw(f"""
+            int lane = lane_idx % {k_lanes};
+            pointer_ = ptr + (warp_idx_residual * {self.warp_rows} + lane % 16) * {self.ld} +
+                (lane / 16) * {self.kpack};
+            """)
         code.ctor_init("k_index_", "0")
         return code
 
@@ -167,6 +185,25 @@ class AmdWarpIterator(bases.GemmWarpIterator):
     def load(self):
         code = pccm.code()
         code.arg("frag", f"{self.fragment_t}&")
+        if self.rdna_layouts:
+            # 16-byte pieces: two per block on gfx11, one on gfx12
+            code.raw(f"""
+            auto frag_ptr = reinterpret_cast<int4*>(&frag);
+            #if defined(__GFX12__)
+            constexpr int kPieces = 1;
+            #else
+            constexpr int kPieces = 2;
+            #endif
+            TV_PRAGMA_UNROLL
+            for (int i = 0; i < {self.num_blocks}; ++i){{
+                TV_PRAGMA_UNROLL
+                for (int p = 0; p < kPieces; ++p){{
+                    frag_ptr[i * 2 + p] = reinterpret_cast<const int4*>(
+                        pointer_ + i * {16 * self.ld} + k_index_ * {self.inst_k})[p];
+                }}
+            }}
+            """)
+            return code
         code.raw(f"""
         auto frag_ptr = reinterpret_cast<{self.access_pointer}>(&frag);
         TV_PRAGMA_UNROLL
@@ -207,12 +244,14 @@ class AmdOutWarpIterator(bases.GemmOutWarpIterator):
     16x16 block of the warp tile) to the shared staging tile, which holds 16
     rows per warp along M.
 
-    acc_rows_of_lane gives the rows of a 16x16 block a lane holds:
-    (row_base(lane), row_step) -> rows row_base + e * row_step, e < rows_per_lane.
+    A lane holds rows row_base + e * kRowStep, e < rows_per_lane, of each
+    16x16 block: row_base_expr is C++ that defines int row_base from lane,
+    row_step C++ that defines constexpr int kRowStep (both may depend on the
+    device target).
     """
     def __init__(self, dtype: dtypes.DType, warp_tile_shape: MetaArray[int],
                  stride: int, rows_per_lane: int, row_base_expr: str,
-                 row_step: int):
+                 row_step: str):
         self.warp_tile_shape = warp_tile_shape
         self.num_n_blocks = warp_tile_shape[1] // 16
         self.rows_per_lane = rows_per_lane
@@ -231,7 +270,8 @@ class AmdOutWarpIterator(bases.GemmOutWarpIterator):
         code.arg("warp_offset_m,warp_offset_n,lane_idx", "int")
         code.raw(f"""
         int lane = lane_idx;
-        int row = warp_offset_m * 16 + ({self.row_base_expr});
+        {self.row_base_expr}
+        int row = warp_offset_m * 16 + row_base;
         pointer_ = ptr + row * {self.stride} + warp_offset_n * {self.warp_tile_shape[1]} + lane % 16;
         """)
         return code
@@ -241,11 +281,12 @@ class AmdOutWarpIterator(bases.GemmOutWarpIterator):
         code = pccm.code()
         code.arg("frag", f"{self.fragment_t} const&")
         code.raw(f"""
+        {self.row_step}
         TV_PRAGMA_UNROLL
         for (int j = 0; j < {self.num_n_blocks}; ++j){{
             TV_PRAGMA_UNROLL
             for (int e = 0; e < {self.rows_per_lane}; ++e){{
-                pointer_[e * {self.row_step * self.stride} + j * 16] = frag[j * {self.rows_per_lane} + e];
+                pointer_[e * kRowStep * {self.stride} + j * 16] = frag[j * {self.rows_per_lane} + e];
             }}
         }}
         """)

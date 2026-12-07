@@ -27,6 +27,7 @@ class GemmAlgo(enum.Enum):
     Ampere = "Ampere"
     # AMD matrix instructions, HIP builds only
     AmdMfma = "AmdMfma"
+    AmdWmma = "AmdWmma"
 
 
 _GEMM_MIN_ARCH_TO_ALGO: List[Tuple[Tuple[int, int], List[str]]] = [
@@ -37,7 +38,7 @@ _GEMM_MIN_ARCH_TO_ALGO: List[Tuple[Tuple[int, int], List[str]]] = [
     ((8, 0), [GemmAlgo.Ampere.value]),
     # never satisfied by a compute capability: on HIP, use
     # get_available_algo_str_from_gfx.
-    ((1000, 0), [GemmAlgo.AmdMfma.value]),
+    ((1000, 0), [GemmAlgo.AmdMfma.value, GemmAlgo.AmdWmma.value]),
 ]
 
 _GEMM_ALGO_TO_MIN_ARCH: Dict[str, Tuple[int, int]] = {}
@@ -77,6 +78,8 @@ def get_available_algo_str_from_gfx(gfx_arch: str) -> List[str]:
     res: List[str] = []
     if gfx in _AMD_MFMA_GFX:
         res.append(GemmAlgo.AmdMfma.value)
+    elif gfx.startswith("gfx11") or gfx.startswith("gfx12"):
+        res.append(GemmAlgo.AmdWmma.value)
     res.extend([GemmAlgo.SimtDP4A.value, GemmAlgo.SimtDP2A.value,
                 GemmAlgo.Simt.value])
     return res
