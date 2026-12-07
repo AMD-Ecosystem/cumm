@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests of the tensorview device layer: warp-aggregated atomics with
-partly active warps, the 32-lane warp operations, block reduce and the
-linear hash table.
+partly active warps, the 32-lane warp operations, block reduce, the
+linear hash table and the saturating float to int8 conversion.
 
 Set CUMM_TEST_BUILD_DIR to keep the built module between runs.
 """
@@ -72,6 +72,23 @@ __global__ void block_reduce_kernel(float *out, const float *in) {
   }
 }
 
+__global__ void to_int8_kernel(int8_t *out, const float *in, int n) {
+  using namespace tv::gemm;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) {
+    return;
+  }
+  // the int8 specializations exist only in the device pass
+#if defined(TV_DEVICE_COMPILE)
+  float v = in[i];
+  tv::half_t h(v);
+  out[i * 4] = NumericConverter<int8_t, float, FloatRoundStyle::round_to_nearest>::convert(v);
+  out[i * 4 + 1] = NumericConverter<int8_t, float, FloatRoundStyle::round_toward_zero>::convert(v);
+  out[i * 4 + 2] = NumericConverter<int8_t, tv::half_t, FloatRoundStyle::round_to_nearest>::convert(h);
+  out[i * 4 + 3] = NumericConverter<int8_t, tv::half_t, FloatRoundStyle::round_toward_zero>::convert(h);
+#endif
+}
+
 } // namespace
 } // namespace tvtest
 """
@@ -84,6 +101,7 @@ class _KernelIncludes(pccm.Class):
         self.add_dependency(TensorViewHashKernel)
         self.add_include("tensorview/parallel/all.h")
         self.add_include("tensorview/cuda/launch.h")
+        self.add_include("tensorview/gemm/math/numeric_convert.h")
 
 
 class TvGpuTest(pccm.Class):
@@ -131,6 +149,22 @@ class TvGpuTest(pccm.Class):
         tv::cuda::Launch launcher(tv::div_up(n, block_size), block_size);
         launcher(tvtest::warp_ops_kernel, out.data_ptr<int>(), n);
         TV_CHECK_CUDA_ERR_V2("warp_ops");
+        """)
+        return code
+
+    @pccm.pybind.mark
+    @pccm.cuda.static_function
+    def to_int8(self):
+        code = pccm.code()
+        code.add_dependency(_KernelIncludes)
+        code.code_after_include = _KERNELS
+        code.arg("out, inp", "tv::Tensor")
+        code.raw(f"""
+        int n = inp.dim(0);
+        tv::cuda::Launch launcher(n);
+        launcher(tvtest::to_int8_kernel, out.data_ptr<int8_t>(),
+                 inp.data_ptr<const float>(), n);
+        TV_CHECK_CUDA_ERR_V2("to_int8");
         """)
         return code
 
@@ -298,3 +332,28 @@ def test_hash_table(lib, key_dtype):
                           count)
     np.testing.assert_array_equal(out_values.cpu().numpy(), values)
     assert int(count.cpu().numpy()[0]) == n
+
+
+def test_float_to_int8(lib):
+    """saturating conversion with CUDA's cvt.{rni,rzi}.sat.s8 results: NaN
+    gives 0, out-of-range values clamp, ties round to even."""
+    from cumm import tensorview as tv
+    vals = np.array([
+        np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0, 0.5, 1.5, 2.5, -0.5,
+        -1.5, -2.5, 1.4, -1.6, 126.5, 127.4, 127.5, 128.0, 300.0, 1e10,
+        -127.5, -128.4, -128.5, -129.0, -1e10
+    ], np.float32)
+    inp = tv.from_numpy(vals).cuda()
+    out = tv.zeros([len(vals), 4], tv.int8, 0)
+    lib.to_int8(out, inp)
+    res = out.cpu().numpy()
+    finite = np.nan_to_num(vals, nan=0.0, posinf=1e30, neginf=-1e30)
+    half = vals.astype(np.float16).astype(np.float32)
+    half = np.nan_to_num(half, nan=0.0, posinf=1e30, neginf=-1e30)
+    expected = np.stack([
+        np.clip(np.rint(finite), -128, 127),
+        np.clip(np.trunc(finite), -128, 127),
+        np.clip(np.rint(half), -128, 127),
+        np.clip(np.trunc(half), -128, 127),
+    ], axis=1).astype(np.int8)
+    np.testing.assert_array_equal(res, expected)

@@ -174,6 +174,10 @@ template <FloatRoundStyle Round, bool RoundToNearest =
 struct HipFloatToInt8Saturate {
   TV_DEVICE_INLINE
   static int8_t convert(float s) {
+    // cvt.sat.s8.f32 on CUDA converts NaN to 0
+    if (__builtin_isnan(s)) {
+      return 0;
+    }
     s = fminf(fmaxf(s, -128.0f), 127.0f);
     return static_cast<int8_t>(RoundToNearest ? __float2int_rn(s)
                                               : __float2int_rz(s));
