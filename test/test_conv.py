@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU implicit-GEMM convolution tests: dense NHWC convolution (2D and 3D,
-forward, backward input and backward weight) and the sparse mask iterators
-used for sparse convolution, each compared with a numpy reference.
+forward and backward input) and the sparse mask iterators used for sparse
+convolution (forward, backward input, backward weight), each compared with
+a numpy reference. The SIMT kernels run everywhere; the AMD
+matrix-instruction kernels where the device has them.
 
-Set CUMM_TEST_BUILD_DIR to keep the built module between runs.
+Set CUMM_TEST_BUILD_DIR to keep the built modules between runs.
 """
 
 import os
@@ -13,6 +15,7 @@ import numpy as np
 import pytest
 
 from cumm.constants import CUMM_CPU_ONLY_BUILD
+from gpu_utils import from_tv, gen_data, rounding_atol, to_tv, zeros_tv
 
 pytestmark = pytest.mark.skipif(CUMM_CPU_ONLY_BUILD,
                                 reason="needs a GPU build of cumm")
@@ -31,8 +34,8 @@ def simt_conv_params():
     from cumm.gemm.algospec.core import GemmAlgo
     res = []
     for ndim in [2, 3]:
-        res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 8), (32, 32, 8), ndim,
-                               ConvIterAlgo.Optimized, 2,
+        res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 8), (32, 32, 8),
+                               ndim, ConvIterAlgo.Optimized, 2,
                                ["f32,f32,f32,f32,f32"], NHWC, NHWC, NHWC,
                                GemmAlgo.Simt, None)
     res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 16), (32, 32, 8), 2,
@@ -51,21 +54,46 @@ def simt_conv_params():
     return res
 
 
+def matrix_conv_params(algo):
+    from cumm.conv.bases import NHWC, ConvIterAlgo
+    from cumm.conv.main import (ConvFwdAndBwdInput, gen_gemm_params,
+                                gen_spwgrad_params)
+    from cumm.gemm.algospec.core import TensorOp
+    top = TensorOp((16, 16, 16))
+    res = []
+    res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32), 2,
+                           ConvIterAlgo.Optimized, 2,
+                           ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"],
+                           NHWC, NHWC, NHWC, algo, top)
+    for ds in ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"]:
+        res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32),
+                               SPARSE_NDIM, ConvIterAlgo.Optimized, 2, ds,
+                               NHWC, NHWC, NHWC, algo, top, mask_sparse=True,
+                               increment_k_first=True, dynamic_mask=False)
+        res += gen_spwgrad_params((64, 64, 32), (32, 32, 32), SPARSE_NDIM,
+                                  ConvIterAlgo.Optimized, 2, ds, NHWC, NHWC,
+                                  NHWC, algo, top, mask_sparse=True,
+                                  increment_k_first=True)
+    return res
+
+
 def build_conv_module(params, name: str):
     import pccm
     from cumm.common import get_hip_build_kwargs
     from cumm.conv.main import ConvMainUnitTest
     cu = ConvMainUnitTest(params)
+    # a namespace per module: pybind11 refuses two modules binding the same
+    # C++ type in one process.
     cu.namespace = f"conv_test.{name}"
     build_dir = _BUILD_ROOT / name
     lib = pccm.builder.build_pybind([cu],
-                                     build_dir / name,
-                                     build_dir=build_dir / "build",
-                                     pybind_file_suffix=".cc",
-                                     verbose=False,
-                                     disable_anno=True,
-                                     std="c++17",
-                                     **get_hip_build_kwargs())
+                                    build_dir / name,
+                                    build_dir=build_dir / "build",
+                                    pybind_file_suffix=".cc",
+                                    verbose=False,
+                                    disable_anno=True,
+                                    std="c++17",
+                                    **get_hip_build_kwargs())
     return getattr(lib.conv_test, name).ConvMainUnitTest
 
 
@@ -74,62 +102,73 @@ def simt_lib():
     return build_conv_module(simt_conv_params(), "conv_simt")
 
 
-def _atol(desp, k, scale):
-    from cumm import dtypes
-    dtc = dtypes.get_dtype_from_tvdtype(desp.dtype_c)
-    dtacc = dtypes.get_dtype_from_tvdtype(desp.dacc)
-    scale = max(1.0, scale)
-    eps_acc = 2.0**-11 if dtacc == dtypes.float16 else 2.0**-24
-    eps_c = 2.0**-11 if dtc == dtypes.float16 else 2.0**-24
-    return scale * (4 * eps_acc * np.sqrt(k) + 2 * eps_c)
+def _device_algos():
+    from cumm import tensorview as tv
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.gemm.algospec.core import get_available_algo_str_from_gfx
+    if not CUMM_HIP_BUILD:
+        return []
+    return get_available_algo_str_from_gfx(tv.get_device_arch())
 
 
-def _iwo_dtypes(desp):
-    """numpy dtypes of input, weight and output for a conv desp."""
+def _op(desp):
+    from cumm.conv.bases import ConvOpType
+    return ConvOpType(int(desp.op_type.value))
+
+
+def _dtypes(desp):
+    """dtypes of (input, weight, output, accumulator) of a conv desp."""
     from cumm import dtypes
     from cumm.conv.bases import ConvOpType
-    abc = [dtypes.get_npdtype(dtypes.get_dtype_from_tvdtype(d))
+    abc = [dtypes.get_dtype_from_tvdtype(d)
            for d in (desp.dtype_a, desp.dtype_b, desp.dtype_c)]
-    op = ConvOpType(int(desp.op_type.value))
+    acc = dtypes.get_dtype_from_tvdtype(desp.dacc)
+    op = _op(desp)
     if op == ConvOpType.kForward:
-        return abc[0], abc[1], abc[2]
+        return abc[0], abc[1], abc[2], acc
     elif op == ConvOpType.kBackwardInput:
-        return abc[2], abc[1], abc[0]
-    return abc[1], abc[2], abc[0]
+        return abc[2], abc[1], abc[0], acc
+    return abc[1], abc[2], abc[0], acc
 
 
-def _dense_ref_fwd(x, w, pad, stride, dil):
-    """x [N, *spatial, C], w [K, *ksize, C] -> [N, *out, K] in float64."""
-    ndim = x.ndim - 2
-    ksize = w.shape[1:-1]
-    out_dims = [(x.shape[1 + i] + 2 * pad[i] - dil[i] * (ksize[i] - 1) - 1) //
-                stride[i] + 1 for i in range(ndim)]
-    xp = np.pad(x.astype(np.float64),
-                [(0, 0)] + [(p, p) for p in pad] + [(0, 0)])
-    out = np.zeros([x.shape[0], *out_dims, w.shape[0]], np.float64)
-    wf = w.astype(np.float64)
-    for kidx in np.ndindex(*ksize):
-        sl = [slice(None)]
-        for i in range(ndim):
-            start = kidx[i] * dil[i]
-            sl.append(slice(start, start + stride[i] * out_dims[i], stride[i]))
-        sl.append(slice(None))
-        patch = xp[tuple(sl)]
-        out += patch @ wf[(slice(None), *kidx, slice(None))].T
-    return out, out_dims
+def _atol(desp, red, ref):
+    """tolerance for the tensor a conv desp writes."""
+    from cumm.conv.bases import ConvOpType
+    di, dw, do, acc = _dtypes(desp)
+    written = {
+        ConvOpType.kForward: do,
+        ConvOpType.kBackwardInput: di,
+        ConvOpType.kBackwardWeight: dw
+    }[_op(desp)]
+    return rounding_atol(written, acc, red, np.abs(ref).max())
+
+
+def _window_slices(kidx, dil, stride, out_dims):
+    sl = [slice(None)]
+    for i in range(len(kidx)):
+        start = kidx[i] * dil[i]
+        sl.append(slice(start, start + stride[i] * out_dims[i], stride[i]))
+    sl.append(slice(None))
+    return tuple(sl)
 
 
 def run_dense_case(lib, desp, n, spatial, c, k, ksize, pad, stride, dil, seed):
+    """size-preserving dense convolution: the dense iterators decompose the
+    GEMM row index with the input (forward) or output (backward input)
+    dimensions, so only convolutions whose output size equals the input
+    size are supported."""
     from cumm import tensorview as tv
     from cumm.conv.bases import ConvOpType
     rng = np.random.default_rng(seed)
     ndim = len(spatial)
-    op = ConvOpType(int(desp.op_type.value))
-    di, dw, do = _iwo_dtypes(desp)
-    x = rng.uniform(-1, 1, size=[n, *spatial, c]).astype(di)
-    w = rng.uniform(-1, 1, size=[k, *ksize, c]).astype(dw)
-    ref_out, out_dims = _dense_ref_fwd(x, w, pad, stride, dil)
-    dout = rng.uniform(-1, 1, size=ref_out.shape).astype(do)
+    op = _op(desp)
+    di, dw, do, _ = _dtypes(desp)
+    x = gen_data(rng, [n, *spatial, c], di)
+    w = gen_data(rng, [k, *ksize, c], dw)
+    out_dims = [(spatial[i] + 2 * pad[i] - dil[i] * (ksize[i] - 1) - 1) //
+                stride[i] + 1 for i in range(ndim)]
+    dout = gen_data(rng, [n, *out_dims, k], do)
+    xf, wf, df = (a.astype(np.float64) for a in (x, w, dout))
     params = tv.gemm.ConvParams(ndim, desp.op_type)
     params.conv_algo_desp = desp
     params.padding = list(pad)
@@ -138,72 +177,48 @@ def run_dense_case(lib, desp, n, spatial, c, k, ksize, pad, stride, dil, seed):
     params.beta = 0.0
     params.split_k_slices = 1
     if op == ConvOpType.kForward:
-        x_tv = tv.from_numpy(x).cuda()
-        w_tv = tv.from_numpy(w).cuda()
-        o_tv = tv.zeros(list(ref_out.shape), tv.float32 if do == np.float32 else tv.float16, 0)
-        params.input, params.weight, params.output = x_tv, w_tv, o_tv
-        res_tv, ref, red = o_tv, ref_out, c * int(np.prod(ksize))
-    elif op == ConvOpType.kBackwardInput:
-        # dx = conv_transpose(dout, w): built from the forward as a sum of
-        # scattered products
-        ref = np.zeros(x.shape, np.float64)
-        xp_shape = [n] + [spatial[i] + 2 * pad[i] for i in range(ndim)] + [c]
-        refp = np.zeros(xp_shape, np.float64)
-        wf = w.astype(np.float64)
+        xp = np.pad(xf, [(0, 0)] + [(p, p) for p in pad] + [(0, 0)])
+        ref = np.zeros([n, *out_dims, k])
         for kidx in np.ndindex(*ksize):
-            sl = [slice(None)]
-            for i in range(ndim):
-                start = kidx[i] * dil[i]
-                sl.append(slice(start, start + stride[i] * out_dims[i], stride[i]))
-            sl.append(slice(None))
-            refp[tuple(sl)] += dout.astype(np.float64) @ wf[(slice(None), *kidx, slice(None))]
-        ref = refp[tuple([slice(None)] + [slice(pad[i], pad[i] + spatial[i]) for i in range(ndim)] + [slice(None)])]
-        x_tv = tv.zeros(list(x.shape), tv.float32 if di == np.float32 else tv.float16, 0)
-        w_tv = tv.from_numpy(w).cuda()
-        o_tv = tv.from_numpy(dout).cuda()
-        params.input, params.weight, params.output = x_tv, w_tv, o_tv
-        res_tv, red = x_tv, k * int(np.prod(ksize))
+            ref += xp[_window_slices(kidx, dil, stride, out_dims)] @ wf[
+                (slice(None), *kidx, slice(None))].T
+        res_tv, res_dtype = zeros_tv(ref.shape, do), do
+        params.input, params.weight, params.output = to_tv(x, di), to_tv(
+            w, dw), res_tv
+        red = c * int(np.prod(ksize))
     else:
-        xp = np.pad(x.astype(np.float64), [(0, 0)] + [(p, p) for p in pad] + [(0, 0)])
-        ref = np.zeros(w.shape, np.float64)
+        assert op == ConvOpType.kBackwardInput
+        refp = np.zeros([n] + [spatial[i] + 2 * pad[i]
+                               for i in range(ndim)] + [c])
         for kidx in np.ndindex(*ksize):
-            sl = [slice(None)]
-            for i in range(ndim):
-                start = kidx[i] * dil[i]
-                sl.append(slice(start, start + stride[i] * out_dims[i], stride[i]))
-            sl.append(slice(None))
-            patch = xp[tuple(sl)].reshape(-1, c)
-            ref[(slice(None), *kidx, slice(None))] = dout.astype(np.float64).reshape(-1, k).T @ patch
-        x_tv = tv.from_numpy(x).cuda()
-        w_tv = tv.zeros(list(w.shape), tv.float32 if dw == np.float32 else tv.float16, 0)
-        o_tv = tv.from_numpy(dout).cuda()
-        params.input, params.weight, params.output = x_tv, w_tv, o_tv
-        res_tv, red = w_tv, int(np.prod(ref_out.shape[:-1]))
+            refp[_window_slices(kidx, dil, stride, out_dims)] += df @ wf[
+                (slice(None), *kidx, slice(None))]
+        ref = refp[tuple([slice(None)] +
+                         [slice(pad[i], pad[i] + spatial[i])
+                          for i in range(ndim)] + [slice(None)])]
+        res_tv, res_dtype = zeros_tv(x.shape, di), di
+        params.input, params.weight, params.output = res_tv, to_tv(
+            w, dw), to_tv(dout, do)
+        red = k * int(np.prod(ksize))
     lib.implicit_gemm2(params)
-    out = res_tv.cpu().numpy().astype(np.float64)
-    np.testing.assert_allclose(out, ref, rtol=0,
-                               atol=_atol(desp, red, np.abs(ref).max()),
+    out = from_tv(res_tv, res_dtype).astype(np.float64)
+    np.testing.assert_allclose(out, ref, rtol=0, atol=_atol(desp, red, ref),
                                err_msg=str(desp))
 
 
-def test_dense_conv(simt_lib):
-    lib = simt_lib
+def run_dense_all(lib):
     count = 0
     for desp in lib.get_all_conv_algo_desp():
         if desp.mask_sparse:
             continue
-        ndim = desp.ndim
-        if ndim == 2:
-            # the dense iterators decompose the GEMM row index with the
-            # input dims (forward) or output dims (backward input), so only
-            # size-preserving convolutions are tested.
+        if desp.ndim == 2:
             cases = [(2, [13, 17], 16, 24, [3, 3], [1, 1], [1, 1], [1, 1]),
                      (1, [20, 9], 32, 40, [3, 5], [1, 2], [1, 1], [1, 1])]
         else:
             cases = [(1, [7, 9, 6], 16, 24, [3, 3, 3], [1, 1, 1], [1, 1, 1],
                       [1, 1, 1])]
         for i, case in enumerate(cases):
-            n, spatial, c, k, ksize, pad, stride, dil = case
+            n, spatial, c, k = case[:4]
             if not desp.supported(n * int(np.prod(spatial)), k, c, c, k, -1):
                 continue
             run_dense_case(lib, desp, *case, seed=i)
@@ -222,8 +237,7 @@ def _subm_pairs(rng, num_points, grid, ndim):
     coords = sorted(coords)
     index = {c: i for i, c in enumerate(coords)}
     offsets = list(np.ndindex(*([3] * ndim)))
-    kv = len(offsets)
-    pair = np.full([kv, num_points], -1, np.int32)
+    pair = np.full([len(offsets), num_points], -1, np.int32)
     for o, c in enumerate(coords):
         for kk, off in enumerate(offsets):
             nb = tuple(c[i] + off[i] - 1 for i in range(ndim))
@@ -233,118 +247,139 @@ def _subm_pairs(rng, num_points, grid, ndim):
 
 
 def _masks(pair):
-    kv = pair.shape[0]
     mask = np.zeros([pair.shape[1]], np.uint32)
-    for kk in range(kv):
+    for kk in range(pair.shape[0]):
         mask |= (pair[kk] >= 0).astype(np.uint32) << np.uint32(kk)
     return mask
 
 
-def test_sparse_conv(simt_lib):
-    from cumm import tensorview as tv
-    from cumm.conv.bases import ConvOpType
-    lib = simt_lib
-    rng = np.random.default_rng(3)
-    num_points = 3000
-    pair = _subm_pairs(rng, num_points, 24, SPARSE_NDIM)
-    kv = pair.shape[0]
+def _sorted_masks(pair):
+    """the kernels read the row masks in sorted order: mask_argsort gives
+    the row order and mask holds the row masks permuted by it."""
     mask = _masks(pair)
-    # the kernels read the masks in sorted order: mask_argsort gives the row
-    # order, and mask holds the row masks permuted by it.
     argsort = np.argsort(mask, kind="stable")[::-1].astype(np.int32).copy()
-    mask = mask[argsort]
-    # backward input: the gradient of input i gathers from the outputs that
-    # read i, which for submanifold pairs is the mirrored kernel offset.
+    return mask[argsort], argsort
+
+
+def run_sparse_case(lib, fwd, bwd, wgrad, pair, c, k, seed):
+    """forward (which also writes the per-tile masks backward weight uses),
+    backward weight and backward input on one pair table."""
+    from cumm import tensorview as tv
+    rng = np.random.default_rng(seed)
+    kv, num_points = pair.shape
+    di, dw, do, _ = _dtypes(fwd)
+    x = gen_data(rng, [num_points, c], di)
+    w = gen_data(rng, [k, kv, c], dw)
+    dout = gen_data(rng, [num_points, k], do)
+    xf, wf, df = (a.astype(np.float64) for a in (x, w, dout))
+    # backward input gathers from the outputs that read each input, which
+    # for submanifold pairs is the mirrored kernel offset.
     pair_bwd = pair[::-1].copy()
-    mask_bwd = _masks(pair_bwd)
-    argsort_bwd = np.argsort(mask_bwd, kind="stable")[::-1].astype(np.int32).copy()
-    mask_bwd = mask_bwd[argsort_bwd]
-    desps = [d for d in lib.get_all_conv_algo_desp() if d.mask_sparse]
-    by_dtype = {}
-    for d in desps:
-        by_dtype.setdefault(d.dtype_a if ConvOpType(int(d.op_type.value)) != ConvOpType.kBackwardWeight else d.dtype_b, []).append(d)
-    count = 0
-    for _, group in by_dtype.items():
-        fwd = [d for d in group if ConvOpType(int(d.op_type.value)) == ConvOpType.kForward]
-        bwd = [d for d in group if ConvOpType(int(d.op_type.value)) == ConvOpType.kBackwardInput]
-        wgrad = [d for d in group if ConvOpType(int(d.op_type.value)) == ConvOpType.kBackwardWeight]
-        assert fwd and bwd and wgrad
-        fwd, bwd, wgrad = fwd[0], bwd[0], wgrad[0]
-        di, dw, do = _iwo_dtypes(fwd)
-        tvd = tv.float32 if do == np.float32 else tv.float16
-        for c, k in [(32, 64), (48, 40)]:
-            x = rng.uniform(-1, 1, size=[num_points, c]).astype(di)
-            w = rng.uniform(-1, 1, size=[k, kv, c]).astype(dw)
-            dout = rng.uniform(-1, 1, size=[num_points, k]).astype(do)
-            xf, wf, df = (a.astype(np.float64) for a in (x, w, dout))
-            ref_fwd = np.zeros([num_points, k])
-            ref_dx = np.zeros([num_points, c])
-            ref_dw = np.zeros([k, kv, c])
-            for kk in range(kv):
-                valid = pair[kk] >= 0
-                ref_fwd[valid] += xf[pair[kk][valid]] @ wf[:, kk].T
-                ref_dw[:, kk] = df[valid].T @ xf[pair[kk][valid]]
-                vb = pair_bwd[kk] >= 0
-                ref_dx[vb] += df[pair_bwd[kk][vb]] @ wf[:, kk]
-            pair_tv = tv.from_numpy(pair).cuda()
-            mask_tv = tv.from_numpy(mask).cuda()
-            argsort_tv = tv.from_numpy(argsort).cuda()
-            mask_width = fwd.tile_shape[0]
-            mask_out = tv.zeros([(num_points + mask_width - 1) // mask_width],
-                                tv.uint32, 0)
-            # forward, which also writes the per-tile masks backward weight uses
-            x_tv = tv.from_numpy(x).cuda()
-            w_tv = tv.from_numpy(w).cuda()
-            o_tv = tv.zeros([num_points, k], tvd, 0)
-            p = tv.gemm.ConvParams(SPARSE_NDIM, fwd.op_type)
-            p.conv_algo_desp = fwd
-            p.input, p.weight, p.output = x_tv, w_tv, o_tv
-            p.mask, p.mask_argsort, p.indices = mask_tv, argsort_tv, pair_tv
-            p.mask_output = mask_out
-            p.mask_filter = 0xffffffff
-            p.mask_width = mask_width
-            p.beta = 0.0
-            lib.implicit_gemm2(p)
-            np.testing.assert_allclose(o_tv.cpu().numpy().astype(np.float64), ref_fwd, rtol=0,
-                                       atol=_atol(fwd, c * kv, np.abs(ref_fwd).max()),
-                                       err_msg=str(fwd))
-            # backward weight
-            dw_tv = tv.zeros([k, kv, c], tvd, 0)
-            do_tv = tv.from_numpy(dout).cuda()
-            p = tv.gemm.ConvParams(SPARSE_NDIM, wgrad.op_type)
-            p.conv_algo_desp = wgrad
-            p.input, p.weight, p.output = x_tv, dw_tv, do_tv
-            p.mask, p.mask_argsort, p.indices = mask_out, argsort_tv, pair_tv
-            p.mask_filter = 0xffffffff
-            p.mask_width = mask_width
-            p.split_k_slices = 1
-            p.beta = 0.0
-            lib.implicit_gemm2(p)
-            np.testing.assert_allclose(dw_tv.cpu().numpy().astype(np.float64), ref_dw, rtol=0,
-                                       atol=_atol(wgrad, num_points, np.abs(ref_dw).max()),
-                                       err_msg=str(wgrad))
-            # backward input
-            dx_tv = tv.zeros([num_points, c], tvd, 0)
-            p = tv.gemm.ConvParams(SPARSE_NDIM, bwd.op_type)
-            p.conv_algo_desp = bwd
-            p.input, p.weight, p.output = dx_tv, w_tv, do_tv
-            p.mask = tv.from_numpy(mask_bwd).cuda()
-            p.mask_argsort = tv.from_numpy(argsort_bwd).cuda()
-            p.indices = tv.from_numpy(pair_bwd).cuda()
-            p.mask_filter = 0xffffffff
-            p.reverse_mask = False
-            p.beta = 0.0
-            lib.implicit_gemm2(p)
-            np.testing.assert_allclose(dx_tv.cpu().numpy().astype(np.float64), ref_dx, rtol=0,
-                                       atol=_atol(bwd, k * kv, np.abs(ref_dx).max()),
-                                       err_msg=str(bwd))
-            count += 1
-    assert count > 0
+    ref_fwd = np.zeros([num_points, k])
+    ref_dx = np.zeros([num_points, c])
+    ref_dw = np.zeros([k, kv, c])
+    for kk in range(kv):
+        valid = pair[kk] >= 0
+        ref_fwd[valid] += xf[pair[kk][valid]] @ wf[:, kk].T
+        ref_dw[:, kk] = df[valid].T @ xf[pair[kk][valid]]
+        vb = pair_bwd[kk] >= 0
+        ref_dx[vb] += df[pair_bwd[kk][vb]] @ wf[:, kk]
+    mask, argsort = _sorted_masks(pair)
+    pair_tv = tv.from_numpy(pair).cuda()
+    argsort_tv = tv.from_numpy(argsort).cuda()
+    mask_width = fwd.tile_shape[0]
+    mask_out = tv.zeros([(num_points + mask_width - 1) // mask_width],
+                        tv.uint32, 0)
+    x_tv, w_tv, do_tv = to_tv(x, di), to_tv(w, dw), to_tv(dout, do)
+
+    o_tv = zeros_tv([num_points, k], do)
+    p = tv.gemm.ConvParams(SPARSE_NDIM, fwd.op_type)
+    p.conv_algo_desp = fwd
+    p.input, p.weight, p.output = x_tv, w_tv, o_tv
+    p.mask = tv.from_numpy(mask).cuda()
+    p.mask_argsort, p.indices = argsort_tv, pair_tv
+    p.mask_output = mask_out
+    p.mask_filter = 0xffffffff
+    p.mask_width = mask_width
+    p.beta = 0.0
+    lib.implicit_gemm2(p)
+    np.testing.assert_allclose(from_tv(o_tv, do).astype(np.float64),
+                               ref_fwd, rtol=0,
+                               atol=_atol(fwd, c * kv, ref_fwd),
+                               err_msg=str(fwd))
+
+    dw_tv = zeros_tv([k, kv, c], dw)
+    p = tv.gemm.ConvParams(SPARSE_NDIM, wgrad.op_type)
+    p.conv_algo_desp = wgrad
+    p.input, p.weight, p.output = x_tv, dw_tv, do_tv
+    p.mask, p.mask_argsort, p.indices = mask_out, argsort_tv, pair_tv
+    p.mask_filter = 0xffffffff
+    p.mask_width = mask_width
+    p.split_k_slices = 1
+    p.beta = 0.0
+    lib.implicit_gemm2(p)
+    np.testing.assert_allclose(from_tv(dw_tv, dw).astype(np.float64),
+                               ref_dw, rtol=0,
+                               atol=_atol(wgrad, num_points, ref_dw),
+                               err_msg=str(wgrad))
+
+    mask_bwd, argsort_bwd = _sorted_masks(pair_bwd)
+    dx_tv = zeros_tv([num_points, c], di)
+    p = tv.gemm.ConvParams(SPARSE_NDIM, bwd.op_type)
+    p.conv_algo_desp = bwd
+    p.input, p.weight, p.output = dx_tv, w_tv, do_tv
+    p.mask = tv.from_numpy(mask_bwd).cuda()
+    p.mask_argsort = tv.from_numpy(argsort_bwd).cuda()
+    p.indices = tv.from_numpy(pair_bwd).cuda()
+    p.mask_filter = 0xffffffff
+    p.reverse_mask = False
+    p.beta = 0.0
+    lib.implicit_gemm2(p)
+    np.testing.assert_allclose(from_tv(dx_tv, di).astype(np.float64),
+                               ref_dx, rtol=0,
+                               atol=_atol(bwd, k * kv, ref_dx),
+                               err_msg=str(bwd))
+
+
+def run_sparse_all(lib, channels):
+    from cumm.conv.bases import ConvOpType
+    pair = _subm_pairs(np.random.default_rng(3), 3000, 24, SPARSE_NDIM)
+    groups = {}
+    for d in lib.get_all_conv_algo_desp():
+        if d.mask_sparse:
+            groups.setdefault(_dtypes(d)[0], {})[_op(d)] = d
+    assert groups
+    for group in groups.values():
+        for i, (c, k) in enumerate(channels):
+            run_sparse_case(lib, group[ConvOpType.kForward],
+                            group[ConvOpType.kBackwardInput],
+                            group[ConvOpType.kBackwardWeight], pair, c, k, i)
+
+
+def test_dense_conv(simt_lib):
+    run_dense_all(simt_lib)
+
+
+def test_sparse_conv(simt_lib):
+    run_sparse_all(simt_lib, [(32, 64), (48, 40)])
+
+
+@pytest.mark.parametrize("algo_name", ["AmdMfma"])
+def test_matrix_instruction_conv(algo_name):
+    from cumm.gemm.algospec.core import GemmAlgo
+    if algo_name not in _device_algos():
+        pytest.skip(f"device has no {algo_name}")
+    lib = build_conv_module(matrix_conv_params(GemmAlgo(algo_name)),
+                            f"conv_{algo_name.lower()}")
+    run_dense_all(lib)
+    # channel counts are multiples of the 128-bit access width
+    run_sparse_all(lib, [(32, 64), (64, 48)])
 
 
 @pytest.mark.parametrize("mode_name", ["ConstantMemory", "KernelAndCPU"])
 def test_sparse_conv_nvrtc(simt_lib, mode_name):
     """the sparse forward kernel compiled at run time (NVRTC or hipRTC)."""
+    from cumm import dtypes
     from cumm import tensorview as tv
     from cumm.conv.bases import ConvOpType
     from cumm.conv.main import gen_gemm_kernels
@@ -367,28 +402,24 @@ def test_sparse_conv_nvrtc(simt_lib, mode_name):
     num_points = 2000
     pair = _subm_pairs(rng, num_points, 20, SPARSE_NDIM)
     kv = pair.shape[0]
-    mask = _masks(pair)
-    argsort = np.argsort(mask, kind="stable")[::-1].astype(np.int32).copy()
-    mask = mask[argsort]
+    mask, argsort = _sorted_masks(pair)
     c, k = 32, 64
-    x = rng.uniform(-1, 1, size=[num_points, c]).astype(np.float32)
-    w = rng.uniform(-1, 1, size=[k, kv, c]).astype(np.float32)
+    x = gen_data(rng, [num_points, c], dtypes.float32)
+    w = gen_data(rng, [k, kv, c], dtypes.float32)
     ref = np.zeros([num_points, k])
     for kk in range(kv):
         valid = pair[kk] >= 0
         ref[valid] += x[pair[kk][valid]].astype(np.float64) @ w[:, kk].T.astype(np.float64)
-    x_tv = tv.from_numpy(x).cuda()
-    w_tv = tv.from_numpy(w).cuda()
     o_tv = tv.zeros([num_points, k], tv.float32, 0)
-    pair_tv = tv.from_numpy(pair).cuda()
-    mask_tv = tv.from_numpy(mask).cuda()
-    argsort_tv = tv.from_numpy(argsort).cuda()
     mask_out = tv.zeros([(num_points + desp.tile_shape[0] - 1) // desp.tile_shape[0]],
                         tv.uint32, 0)
     p = tv.gemm.ConvParams(SPARSE_NDIM, desp.op_type)
     p.conv_algo_desp = desp
-    p.input, p.weight, p.output = x_tv, w_tv, o_tv
-    p.mask, p.mask_argsort, p.indices = mask_tv, argsort_tv, pair_tv
+    p.input, p.weight, p.output = to_tv(x, dtypes.float32), to_tv(
+        w, dtypes.float32), o_tv
+    p.mask = tv.from_numpy(mask).cuda()
+    p.mask_argsort = tv.from_numpy(argsort).cuda()
+    p.indices = tv.from_numpy(pair).cuda()
     p.mask_output = mask_out
     p.mask_filter = 0xffffffff
     p.mask_width = desp.tile_shape[0]
@@ -411,5 +442,4 @@ def test_sparse_conv_nvrtc(simt_lib, mode_name):
     p.nvrtc_params = nv
     tv.gemm.run_nvrtc_conv_kernel(p)
     np.testing.assert_allclose(o_tv.cpu().numpy().astype(np.float64), ref,
-                               rtol=0,
-                               atol=_atol(desp, c * kv, np.abs(ref).max()))
+                               rtol=0, atol=_atol(desp, c * kv, ref))
