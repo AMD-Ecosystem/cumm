@@ -4,6 +4,7 @@
 # Note: To use the 'upload' functionality of this file, you must:
 #   $ pip install twine
 
+import importlib.util
 import io
 import os
 import shutil
@@ -26,11 +27,22 @@ cuda_ver = os.getenv("CUMM_CUDA_VERSION", None)
 if cuda_ver is not None and cuda_ver != "":
     cuda_ver = cuda_ver.replace(".", "")  # 10.2 to 102
     RELEASE_NAME += "-cu{}".format(cuda_ver)
-# ROCm wheels are named per ROCm major version: CUMM_ROCM_VERSION=10.2 gives
-# cumm-rocm10.
-rocm_ver = os.getenv("CUMM_ROCM_VERSION", None)
-if rocm_ver is not None and rocm_ver != "":
-    RELEASE_NAME += "-rocm{}".format(rocm_ver.split(".")[0])
+# cumm/constants.py without importing the cumm package
+_constants_spec = importlib.util.spec_from_file_location(
+    "_cumm_constants", Path(__file__).parent / "cumm" / "constants.py")
+_constants = importlib.util.module_from_spec(_constants_spec)
+_constants_spec.loader.exec_module(_constants)
+CUMM_HIP_BUILD = _constants.CUMM_HIP_BUILD
+CUMM_ROCM_BUILD_VERSION = _constants.CUMM_ROCM_BUILD_VERSION
+if CUMM_HIP_BUILD:
+    # named after the ROCm version the build uses: ROCm 10.2 gives
+    # cumm-rocm102.
+    if cuda_ver:
+        raise ValueError("CUMM_CUDA_VERSION is set, but this is a ROCm build")
+    if CUMM_ROCM_BUILD_VERSION is None:
+        raise ValueError("can't determine the ROCm version of the ROCm "
+                         "installation used for this build")
+    RELEASE_NAME += "-rocm{}{}".format(*CUMM_ROCM_BUILD_VERSION)
 
 DESCRIPTION = 'CUda Matrix Multiply library'
 URL = 'https://github.com/FindDefinition/cumm'
@@ -157,12 +169,13 @@ class CopyHeaderCallback(ExtCallback):
         code_path = root / "include"
         cccl_path = root / "third_party" / "cccl"
         shutil.copytree(code_path, include_path)
-        from cumm.constants import CUMM_HIP_BUILD, ROCM_PREBUILT_MARKER
+        from cumm.constants import ROCM_PREBUILT_MARKER
         if CUMM_HIP_BUILD:
             # NVIDIA libcu++ and libcudadevrt are not part of a ROCm wheel.
             from cumm.common import get_hip_archs
             with (package_dir / "cumm" / ROCM_PREBUILT_MARKER).open("w") as f:
                 f.write(" ".join(get_hip_archs()) + "\n")
+                f.write("{}.{}\n".format(*CUMM_ROCM_BUILD_VERSION))
             return
         if cccl_path.exists():
             libcudacxx_include = cccl_path / "libcudacxx" / "include"
@@ -202,7 +215,6 @@ class HipPCCMBuild(PCCMBuild):
 disable_jit = os.getenv("CUMM_DISABLE_JIT", None)
 
 if disable_jit is not None and disable_jit == "1":
-    from cumm.constants import CUMM_HIP_BUILD
     cmdclass = {
         'upload': UploadCommand,
         'build_ext': HipPCCMBuild if CUMM_HIP_BUILD else PCCMBuild,
