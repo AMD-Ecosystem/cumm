@@ -26,6 +26,11 @@ cuda_ver = os.getenv("CUMM_CUDA_VERSION", None)
 if cuda_ver is not None and cuda_ver != "":
     cuda_ver = cuda_ver.replace(".", "")  # 10.2 to 102
     RELEASE_NAME += "-cu{}".format(cuda_ver)
+# ROCm wheels are named per ROCm major version: CUMM_ROCM_VERSION=10.2 gives
+# cumm-rocm10.
+rocm_ver = os.getenv("CUMM_ROCM_VERSION", None)
+if rocm_ver is not None and rocm_ver != "":
+    RELEASE_NAME += "-rocm{}".format(rocm_ver.split(".")[0])
 
 DESCRIPTION = 'CUda Matrix Multiply library'
 URL = 'https://github.com/FindDefinition/cumm'
@@ -152,6 +157,13 @@ class CopyHeaderCallback(ExtCallback):
         code_path = root / "include"
         cccl_path = root / "third_party" / "cccl"
         shutil.copytree(code_path, include_path)
+        from cumm.constants import CUMM_HIP_BUILD, ROCM_PREBUILT_MARKER
+        if CUMM_HIP_BUILD:
+            # NVIDIA libcu++ and libcudadevrt are not part of a ROCm wheel.
+            from cumm.common import get_hip_archs
+            with (package_dir / "cumm" / ROCM_PREBUILT_MARKER).open("w") as f:
+                f.write(" ".join(get_hip_archs()) + "\n")
+            return
         if cccl_path.exists():
             libcudacxx_include = cccl_path / "libcudacxx" / "include"
             if libcudacxx_include.exists():
@@ -167,12 +179,33 @@ class CopyHeaderCallback(ExtCallback):
             # target_dir = target_nvrtc_include_path
             # shutil.copytree(nvrtc_headers, target_dir)
 
+class HipPCCMBuild(PCCMBuild):
+    """PCCMBuild for ROCm: PCCMExtension doesn't forward the build_pybind
+    arguments that compile .cu sources with the ROCm clang, so add them
+    here."""
+    def build_extension(self, ext):
+        from cumm.common import get_hip_build_kwargs
+        hip_kwargs = get_hip_build_kwargs()
+        build_pybind = pccm.builder.build_pybind
+
+        def build_pybind_hip(*args, **kwargs):
+            kwargs.update(hip_kwargs)
+            return build_pybind(*args, **kwargs)
+
+        pccm.builder.build_pybind = build_pybind_hip
+        try:
+            return super().build_extension(ext)
+        finally:
+            pccm.builder.build_pybind = build_pybind
+
+
 disable_jit = os.getenv("CUMM_DISABLE_JIT", None)
 
 if disable_jit is not None and disable_jit == "1":
+    from cumm.constants import CUMM_HIP_BUILD
     cmdclass = {
         'upload': UploadCommand,
-        'build_ext': PCCMBuild,
+        'build_ext': HipPCCMBuild if CUMM_HIP_BUILD else PCCMBuild,
     }
     from cumm.csrc.arrayref import ArrayPtr
     from cumm.tensorview_bind import TensorViewBind, AppleMetalImpl

@@ -19,12 +19,18 @@ from pccm.utils import project_is_editable, project_is_installed
 import os 
 import sys
 from .__version__ import __version__
-from .constants import CUMM_CPU_ONLY_BUILD, CUMM_DISABLE_JIT, PACKAGE_NAME
+from .constants import CUMM_CPU_ONLY_BUILD, CUMM_DISABLE_JIT, CUMM_HIP_BUILD, PACKAGE_NAME
 from cumm.constants import PACKAGE_ROOT
 from ccimport import compat
 from pathlib import Path 
 import importlib.util 
 import subprocess
+
+if CUMM_HIP_BUILD and importlib.util.find_spec("rocm_sdk") is not None:
+    # ROCm installed from pip: load the HIP runtime before core_cc, which
+    # (in a wheel) has no run path to it.
+    import rocm_sdk
+    rocm_sdk.preload_libraries("amdhip64", "hiprtc")
 
 if project_is_installed(PACKAGE_NAME) and project_is_editable(
         PACKAGE_NAME) and not CUMM_DISABLE_JIT:

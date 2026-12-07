@@ -72,10 +72,17 @@ def _find_rocm_root() -> Optional[Path]:
 CUMM_CUDA_VERSION = os.getenv("CUMM_CUDA_VERSION", None)
 # set CUMM_ROCM=1 to build for ROCm on a machine that also has nvcc.
 _CUMM_ROCM_ENV = os.getenv("CUMM_ROCM", None)
+# written into a ROCm wheel, holds the gfx targets core_cc was built for.
+ROCM_PREBUILT_MARKER = "rocm_prebuilt.txt"
+TENSORVIEW_IS_ROCM_PREBUILT = (PACKAGE_ROOT / ROCM_PREBUILT_MARKER).exists()
 CUMM_HIP_BUILD = False
 CUMM_ROCM_PATH: Optional[Path] = None
 if TENSORVIEW_IS_CUDA_PREBUILT:
     CUMM_CPU_ONLY_BUILD = False 
+elif TENSORVIEW_IS_ROCM_PREBUILT:
+    CUMM_CPU_ONLY_BUILD = False
+    CUMM_HIP_BUILD = True
+    CUMM_ROCM_PATH = _find_rocm_root()
 else:
     _has_nvcc = False
     if _CUMM_ROCM_ENV != "1":
