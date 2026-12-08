@@ -133,8 +133,8 @@ class AmdWarpIterator(bases.GemmWarpIterator):
     """loads the operand fragments of one wavefront from a [rows][K] shared
     tile: for each 16-row block of the warp tile, lane l reads row l % 16 at
     K offset kpack * (l / 16) .. + kpack - 1 of the current inst_k slice,
-    which is the operand register layout of the 16x16xinst_k matrix
-    instructions (lanes beyond 16 * inst_k / kpack repeat the first ones).
+    which is the MFMA operand register layout (lanes beyond
+    16 * inst_k / kpack repeat the first ones); WMMA below.
     """
     def __init__(self, dtype: dtypes.DType, warp_rows: int, tile_k: int,
                  num_stage: int, inst_k: int, kpack: int,
@@ -143,9 +143,10 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         self.inst_k = inst_k
         self.kpack = kpack
         # WMMA: gfx11 lanes hold all 16 K values of their row (lanes
-        # 16-31 repeat lanes 0-15), gfx12 and gfx1250 lanes hold 8
-        # (K = 8 * (l / 16)). The fragment has room for 16 per block; gfx12
-        # and gfx1250 use the first 8.
+        # 16-31 repeat lanes 0-15), gfx12 and gfx1250 lanes hold 8, loaded
+        # as K = 8 * (l / 16) .. + 7 in A and B alike (see wmma/amd.py).
+        # The fragment has room for 16 per block; gfx12 and gfx1250 use the
+        # first 8.
         self.rdna_layouts = rdna_layouts
         if rdna_layouts:
             assert kpack == 16 and inst_k == 16 and dtype.itemsize() == 2

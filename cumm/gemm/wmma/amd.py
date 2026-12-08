@@ -5,13 +5,19 @@ MFMA (CDNA, wave64): __builtin_amdgcn_mfma_f32_16x16x16{f16,bf16_1k}.
 Lane l holds A[l % 16][4 * (l / 16) + i], B[4 * (l / 16) + i][l % 16] and
 D[4 * (l / 16) + i][l % 16], i < 4.
 
-WMMA (wave32), one kernel for both layouts, chosen per device pass:
-gfx11 (__builtin_amdgcn_wmma_f32_16x16x16_{f16,bf16}_w32): lane l holds all
-16 K values of A row l % 16 and B column l % 16, and D[2i + l / 16][l % 16];
-gfx12 (..._w32_gfx12): K = 8 * (l / 16) + i, i < 8, and D[8 * (l / 16) + i][l % 16].
-gfx1250 (__builtin_amdgcn_wmma_f32_16x16x32_{f16,bf16}): operand elements 0-7
-hold K = 8 * (l / 16) + i as on gfx12, elements 8-15 K = 16 + 8 * (l / 16) + i,
-and D is as on gfx12; each 16-K step fills elements 0-7 and zeroes 8-15.
+WMMA (wave32), one kernel for both layouts, chosen per device pass. Lane l
+holds A row l % 16 and B column l % 16. Layouts as AMD's matrix instruction
+calculator gives them:
+gfx11 (__builtin_amdgcn_wmma_f32_16x16x16_{f16,bf16}_w32): operand element i
+holds K = i, i < 16, and D[2i + l / 16][l % 16], i < 8.
+gfx12 (..._w32_gfx12): operand element i holds
+K = 8 * (i / 4) + 4 * (l / 16) + i % 4, i < 8, and D[8 * (l / 16) + i][l % 16].
+The kernels load K = 8 * (l / 16) + i into element i of both A and B instead
+(rocWMMA's order); the product only needs A and B to agree on which K each
+element holds, so any order shared by both gives the same D.
+gfx1250 (__builtin_amdgcn_wmma_f32_16x16x32_{f16,bf16}, not in the
+calculator): elements 0-7 are loaded as on gfx12 and elements 8-15 of both A
+and B are zero, so each instruction covers one 16-K step; D is as on gfx12.
 """
 
 from typing import Tuple
