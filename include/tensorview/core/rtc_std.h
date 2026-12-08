@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Standard library for runtime-compiled kernels. NVRTC has none, so
-// nvrtc_std.h supplies the parts tensorview uses; hipRTC compiles against
-// the host C++ standard library, so the real headers are used there.
+// nvrtc_std.h supplies the parts tensorview uses, callable from device code.
+// hipRTC compiles against the host C++ standard library, where clang makes
+// only constexpr functions callable from device code, and before C++20
+// std::swap and tuple assignment are not constexpr. Declaring <utility>,
+// <tuple> and <array> host and device gives hipRTC kernels the same parts
+// at any -std. They come first so no other header has included them yet;
+// <cstddef> and <new> go before them, outside the pragma, because clang's
+// wrappers already add device functions to those two.
 #pragma once
 #if defined(__HIPCC_RTC__)
+#include <cstddef>
+#include <new>
+#pragma clang force_cuda_host_device begin
+#include <utility>
+#include <tuple>
 #include <array>
+#pragma clang force_cuda_host_device end
 #include <cassert>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <tuple>
 #include <type_traits>
-#include <utility>
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
