@@ -523,11 +523,14 @@ def _hip_version_str(version: int) -> str:
             f"{version % 100000}")
 
 
-# hipRTC predefines its release's HIP_VERSION_MAJOR/MINOR/PATCH, with no header
+# hipRTC predefines its release's HIP_VERSION_MAJOR/MINOR/PATCH, with no header.
+# An error, unlike a warning, is still logged under -w or
+# -Wno-#pragma-messages (HIPRTC_COMPILE_OPTIONS_APPEND), and it stops the
+# compile before code generation; the failed compile is expected.
 _HIPRTC_VERSION_SRC = (
     b"#define CUMM_STR_(x) #x\n"
     b"#define CUMM_STR(x) CUMM_STR_(x)\n"
-    b"#pragma message(\"cumm_hiprtc_version \" CUMM_STR(HIP_VERSION_MAJOR) \" \" "
+    b"#pragma GCC error(\"cumm_hiprtc_version \" CUMM_STR(HIP_VERSION_MAJOR) \" \" "
     b"CUMM_STR(HIP_VERSION_MINOR) \" \" CUMM_STR(HIP_VERSION_PATCH))\n")
 
 
