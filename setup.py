@@ -60,6 +60,9 @@ REQUIRED = [
     "sympy",
     "contextvars; python_version == \"3.6\"",
 ]
+if CUMM_HIP_BUILD:
+    # the ROCm runtime packages of the release the build used, as in the name
+    REQUIRED.append("rocm[libraries]=={}.{}.*".format(*CUMM_ROCM_BUILD_VERSION))
 
 # What packages are optional?
 EXTRAS = {
