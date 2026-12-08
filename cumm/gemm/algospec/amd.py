@@ -45,7 +45,7 @@ _FAMILY_INFO = {
     #        C++ defining the lane's first D row, C++ defining the row step)
     GemmAlgo.AmdMfma: ("mfma", 64, 4, "int row_base = 4 * (lane / 16);",
                        "constexpr int kRowStep = 1;"),
-    # gfx11 holds D rows 2e + l / 16, gfx12 rows 8 * (l / 16) + e
+    # gfx11 holds D rows 2e + l / 16, gfx12 and gfx1250 rows 8 * (l / 16) + e
     GemmAlgo.AmdWmma: ("wmma", 32, 8, _RDNA_ROW_BASE, _RDNA_ROW_STEP),
 }
 

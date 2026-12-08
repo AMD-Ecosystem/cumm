@@ -5,10 +5,13 @@ MFMA (CDNA, wave64): __builtin_amdgcn_mfma_f32_16x16x16{f16,bf16_1k}.
 Lane l holds A[l % 16][4 * (l / 16) + i], B[4 * (l / 16) + i][l % 16] and
 D[4 * (l / 16) + i][l % 16], i < 4.
 
-WMMA (RDNA, wave32), one kernel for both layouts, chosen per device pass:
+WMMA (wave32), one kernel for both layouts, chosen per device pass:
 gfx11 (__builtin_amdgcn_wmma_f32_16x16x16_{f16,bf16}_w32): lane l holds all
 16 K values of A row l % 16 and B column l % 16, and D[2i + l / 16][l % 16];
 gfx12 (..._w32_gfx12): K = 8 * (l / 16) + i, i < 8, and D[8 * (l / 16) + i][l % 16].
+gfx1250 (__builtin_amdgcn_wmma_f32_16x16x32_{f16,bf16}): operand elements 0-7
+hold K = 8 * (l / 16) + i as on gfx12, elements 8-15 K = 16 + 8 * (l / 16) + i,
+and D is as on gfx12; each 16-K step fills elements 0-7 and zeroes 8-15.
 """
 
 from typing import Tuple
@@ -19,14 +22,17 @@ from cumm import dtypes
 from cumm.common import TensorViewNVRTC
 from cumm.gemm import bases
 from cumm.gemm.algospec.core import (AMD_WMMA_GFX11, AMD_WMMA_GFX12,
-                                     amd_target_guard)
+                                     AMD_WMMA_GFX1250, amd_target_guard)
 
 # device targets the generated instructions exist on
 MFMA_ARCH_GUARD = ("defined(__gfx90a__) || defined(__gfx942__) || "
                    "defined(__gfx950__)")
-WMMA_ARCH_GUARD = amd_target_guard(AMD_WMMA_GFX11 + AMD_WMMA_GFX12)
-# device pass of a target with the gfx12 WMMA layout
-WMMA_GFX12_GUARD = amd_target_guard(AMD_WMMA_GFX12)
+WMMA_ARCH_GUARD = amd_target_guard(AMD_WMMA_GFX11 + AMD_WMMA_GFX12 +
+                                   AMD_WMMA_GFX1250)
+# device pass of a target with the gfx12 WMMA operand and D layout
+WMMA_GFX12_GUARD = amd_target_guard(AMD_WMMA_GFX12 + AMD_WMMA_GFX1250)
+# device pass of a target with the 16x16x32 WMMA instructions
+WMMA_K32_GUARD = amd_target_guard(AMD_WMMA_GFX1250)
 
 
 class WarpMmaAmd(bases.WarpMma):
@@ -52,7 +58,8 @@ class WarpMmaAmd(bases.WarpMma):
             self.acc_per_block = 4
             self.arch_guard = MFMA_ARCH_GUARD
         else:
-            # room for gfx11's 16 operand values; gfx12 uses the first 8
+            # room for gfx11's 16 operand values; gfx12 and gfx1250 use
+            # the first 8
             self.kpack = 16
             self.acc_per_block = 8
             self.arch_guard = WMMA_ARCH_GUARD
@@ -137,7 +144,14 @@ class WarpMmaAmd(bases.WarpMma):
             for (int j = 0; j < {self.blocks_n}; ++j){{
                 acc_t c;
                 __builtin_memcpy(&c, &D[(i * {self.blocks_n} + j) * {acc}], sizeof(c));
-        #if {WMMA_GFX12_GUARD}
+        #if {WMMA_K32_GUARD}
+                const operand_t zero = {{}};
+                c = __builtin_amdgcn_wmma_f32_16x16x32_{name}(false,
+                    __builtin_shufflevector(a[i], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                    false,
+                    __builtin_shufflevector(b[j], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                    (short)0, c, false, false);
+        #elif {WMMA_GFX12_GUARD}
                 c = __builtin_amdgcn_wmma_f32_16x16x16_{name}_w32_gfx12(a[i], b[j], c);
         #else
                 c = __builtin_amdgcn_wmma_f32_16x16x16_{name}_w32(a[i], b[j], c);

@@ -142,9 +142,10 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         self.warp_rows = warp_rows
         self.inst_k = inst_k
         self.kpack = kpack
-        # RDNA WMMA: gfx11 lanes hold all 16 K values of their row (lanes
-        # 16-31 repeat lanes 0-15), gfx12 lanes hold 8 (K = 8 * (l / 16)).
-        # The fragment has room for 16 per block; gfx12 uses the first 8.
+        # WMMA: gfx11 lanes hold all 16 K values of their row (lanes
+        # 16-31 repeat lanes 0-15), gfx12 and gfx1250 lanes hold 8
+        # (K = 8 * (l / 16)). The fragment has room for 16 per block; gfx12
+        # and gfx1250 use the first 8.
         self.rdna_layouts = rdna_layouts
         if rdna_layouts:
             assert kpack == 16 and inst_k == 16 and dtype.itemsize() == 2
@@ -187,7 +188,7 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         code = pccm.code()
         code.arg("frag", f"{self.fragment_t}&")
         if self.rdna_layouts:
-            # 16-byte pieces: two per block on gfx11, one on gfx12
+            # 16-byte pieces: two per block on gfx11, one on gfx12 and gfx1250
             code.raw(f"""
             auto frag_ptr = reinterpret_cast<int4*>(&frag);
             #if {WMMA_GFX12_GUARD}

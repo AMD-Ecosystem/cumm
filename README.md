@@ -90,7 +90,7 @@ cumm builds for ROCm on Linux when ```nvcc``` isn't found and a ROCm installatio
 fp16 and bf16 GEMM and convolution kernels (fp32 accumulation) have two families that use AMD matrix instructions; the SIMT kernels cover the other types and GPUs:
 
 * ```AmdMfma```, for CDNA GPUs (gfx90a, gfx942, gfx950). Tested on gfx942; built, not run, for gfx90a and gfx950.
-* ```AmdWmma```, for RDNA3 and RDNA4 GPUs (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153, gfx1200, gfx1201). Built, not yet run on an RDNA GPU. Other targets, such as gfx1250, don't have these instructions and get the SIMT kernels only.
+* ```AmdWmma```, for GPUs with WMMA instructions (gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1152, gfx1153, gfx1200, gfx1201, gfx1250, gfx1250-strict).
 
 On ROCm, choose kernels with ```cumm.gemm.algospec.core.get_available_algo_str_from_gfx(tv.get_device_arch())```: the major/minor numbers HIP reports are shared by several gfx targets.
 
