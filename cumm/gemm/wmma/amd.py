@@ -117,16 +117,24 @@ class WarpMmaAmd(bases.WarpMma):
 
     def _call_wmma(self, code: pccm.FunctionCode, elem: str):
         name = "f16" if self.dtype_ab == dtypes.float16 else "bf16"
+        # the gfx11 and gfx12 bf16 builtins take short vectors, the 16x16x32
+        # one __bf16 vectors
+        k32_elem = "_Float16" if self.dtype_ab == dtypes.float16 else "__bf16"
         acc = self.acc_per_block
         code.raw(f"""
         D = C;
         #if defined(__HIP_DEVICE_COMPILE__) && ({self.arch_guard})
-        #if {WMMA_GFX12_GUARD}
+        #if {WMMA_K32_GUARD}
         constexpr int kOperand = 8;
+        typedef {k32_elem} elem_t;
+        #elif {WMMA_GFX12_GUARD}
+        constexpr int kOperand = 8;
+        typedef {elem} elem_t;
         #else
         constexpr int kOperand = 16;
+        typedef {elem} elem_t;
         #endif
-        typedef {elem} operand_t __attribute__((ext_vector_type(kOperand)));
+        typedef elem_t operand_t __attribute__((ext_vector_type(kOperand)));
         typedef float acc_t __attribute__((ext_vector_type({acc})));
         operand_t a[{self.blocks_m}];
         operand_t b[{self.blocks_n}];
