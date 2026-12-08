@@ -750,6 +750,7 @@ class ConvKernel(GemmComponentBase):
     def conv_kernel(self):
         code = pccm.cuda.PTXCode()
         # code.add_pre_attr(f"__launch_bounds__({self.num_threads}, 4)")
+        constants.add_hip_launch_bounds(code, self.num_threads)
         if self.is_nvrtc:
             if self.nvrtc_mode != NVRTCMode.ConstantMemory:
                 if self.nvrtc_mode == NVRTCMode.Direct:

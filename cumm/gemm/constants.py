@@ -33,6 +33,13 @@ def kernel_body_guard(arch_num: int, device_guard: Optional[str] = None) -> str:
     return f"defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= {arch_num})"
 
 
+def add_hip_launch_bounds(code, num_threads: int) -> None:
+    """without launch bounds HIP-clang assumes 1024-thread blocks and limits
+    the registers of every kernel to fit them."""
+    if CUMM_HIP_BUILD:
+        code.add_pre_attr(f"__launch_bounds__({num_threads})")
+
+
 class NVRTCConstants:
     SIZEOF_KEY = "kSizeOfParams"
     SMEM_KEY = "kSmemSize"

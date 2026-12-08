@@ -592,6 +592,7 @@ class GemmKernel(GemmComponentBase):
     @pccm.cuda.cuda_global_function  # (inline=True)
     def gemm_kernel(self):
         code = pccm.code()
+        constants.add_hip_launch_bounds(code, self.num_threads)
         if self.is_nvrtc:
             if self.nvrtc_mode != NVRTCMode.ConstantMemory:
                 if self.nvrtc_mode == NVRTCMode.Direct:
