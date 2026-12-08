@@ -58,24 +58,16 @@ def _nvrtc_params(ker, mod, nvrtc_mode):
     return p
 
 
-@pytest.mark.parametrize("ds", _DTYPES)
-@pytest.mark.parametrize("trans", [(False, False), (True, False),
-                                   (False, True)])
-def test_nvrtc_gemm(ds, trans):
+def _run_rtc_gemm(params, m, n, k):
+    """compile one kernel at run time in every mode and compare it with
+    numpy."""
     from cumm import dtypes
     from cumm import tensorview as tv
-    from cumm.gemm import kernel
-    from cumm.gemm.main import GemmAlgoParams
-    ta, tb = trans
-    params = GemmAlgoParams((64, 64, 16) if ds.startswith("f16") else
-                            (64, 64, 8), (32, 32, 8), 2, ds, ta, tb, False,
-                            kernel.GemmAlgo.Simt, None)
+    from gpu_utils import from_tv, gen_data, rounding_atol, to_tv
+    ta, tb = params.trans_a, params.trans_b
     rng = np.random.default_rng(0)
-    m, n, k = 133, 70, 96
-    npa = dtypes.get_npdtype(params.dtype_a)
-    npc = dtypes.get_npdtype(params.dtype_c)
-    a = rng.uniform(-1, 1, size=[k, m] if ta else [m, k]).astype(npa)
-    b = rng.uniform(-1, 1, size=[n, k] if tb else [k, n]).astype(npa)
+    a = gen_data(rng, [k, m] if ta else [m, k], params.dtype_a)
+    b = gen_data(rng, [n, k] if tb else [k, n], params.dtype_b)
     ref = (a.T if ta else a).astype(np.float64) @ (b.T if tb else b).astype(
         np.float64)
     for mode in _modes():
@@ -85,6 +77,8 @@ def test_nvrtc_gemm(ds, trans):
         algo = tv.gemm.GemmAlgoDesp()
         algo.tile_shape = params.ts
         algo.warp_tile_shape = params.wts
+        if params.tensorop is not None:
+            algo.tensorop = list(params.tensorop.shape)
         algo.num_stage = params.num_stage
         algo.dacc = params.dtype_acc.tv_dtype
         algo.dcomp = params.dtype_comp.tv_dtype
@@ -98,19 +92,52 @@ def test_nvrtc_gemm(ds, trans):
         gp = tv.gemm.GemmParams()
         gp.algo_desp = algo
         gp.split_k_slices = 1
-        a_tv = tv.from_numpy(a).cuda()
-        b_tv = tv.from_numpy(b).cuda()
-        c = np.zeros([m, n], npc)
-        c_tv = tv.from_numpy(c).cuda()
+        a_tv = to_tv(a, params.dtype_a)
+        b_tv = to_tv(b, params.dtype_b)
+        c_tv = tv.zeros([m, n], params.dtype_c.tv_dtype, 0)
         gp.a, gp.b, gp.c = a_tv, b_tv, c_tv
         gp.alpha, gp.beta = 1.0, 0.0
         gp.nvrtc_params = _nvrtc_params(ker, mod, mode)
         tv.gemm.run_nvrtc_gemm_kernel(gp)
-        out = c_tv.cpu().numpy().astype(np.float64)
-        atol = np.abs(ref).max() * (4 * 2.0**-24 * np.sqrt(k) +
-                                    2 * (2.0**-11 if npc == np.float16 else 2.0**-24))
+        out = from_tv(c_tv, params.dtype_c).astype(np.float64)
+        atol = rounding_atol(params.dtype_c, params.dtype_acc, k,
+                             np.abs(ref).max())
         np.testing.assert_allclose(out, ref, rtol=0, atol=max(atol, 1e-5),
                                    err_msg=f"{ker.get_algo_name()} {mode}")
+
+
+@pytest.mark.parametrize("ds", _DTYPES)
+@pytest.mark.parametrize("trans", [(False, False), (True, False),
+                                   (False, True)])
+def test_nvrtc_gemm(ds, trans):
+    from cumm.gemm import kernel
+    from cumm.gemm.main import GemmAlgoParams
+    ta, tb = trans
+    params = GemmAlgoParams((64, 64, 16) if ds.startswith("f16") else
+                            (64, 64, 8), (32, 32, 8), 2, ds, ta, tb, False,
+                            kernel.GemmAlgo.Simt, None)
+    _run_rtc_gemm(params, 133, 70, 96)
+
+
+@pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
+@pytest.mark.parametrize("ds", ["f16,f16,f16,f32,f32",
+                                "bf16,bf16,f32,f32,f32"])
+def test_nvrtc_matrix_instruction_gemm(algo_name, ds):
+    """the AMD matrix-instruction family the device supports, compiled at
+    run time."""
+    from cumm import tensorview as tv
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.gemm import kernel
+    from cumm.gemm.algospec.core import (TensorOp,
+                                         get_available_algo_str_from_gfx)
+    from cumm.gemm.main import GemmAlgoParams
+    if (not CUMM_HIP_BUILD or algo_name not in
+            get_available_algo_str_from_gfx(tv.get_device_arch())):
+        pytest.skip(f"device has no {algo_name}")
+    params = GemmAlgoParams((64, 64, 32), (32, 32, 32), 2, ds, False, True,
+                            False, kernel.GemmAlgo(algo_name),
+                            TensorOp((16, 16, 16)))
+    _run_rtc_gemm(params, 136, 72, 96)
 
 
 def test_dynamic_parallelism_refused_on_hip():

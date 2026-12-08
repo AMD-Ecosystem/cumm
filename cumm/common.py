@@ -25,7 +25,7 @@ import pccm
 from ccimport import compat
 
 from cumm.constants import CUMM_APPLE_METAL_CPP_ROOT, CUMM_CPU_ONLY_BUILD, TENSORVIEW_LIBCUDACXX_PATH, TENSORVIEW_INCLUDE_PATH
-from cumm.constants import CUMM_DISABLE_JIT, CUMM_HIP_BUILD, CUMM_ROCM_PATH
+from cumm.constants import CUMM_DISABLE_JIT, CUMM_HIP_BUILD, CUMM_ROCM_PATH, CUMM_ROCM_PREBUILT_ARCHS
 from cumm.constants import PACKAGE_ROOT
 
 def get_executable_path(executable: str) -> str:
@@ -365,7 +365,9 @@ def hip_arch_to_cc(arch: str) -> Tuple[int, int]:
 
 
 def _get_rocm_path() -> Path:
-    assert CUMM_ROCM_PATH is not None, "ROCm not found, set ROCM_PATH"
+    assert CUMM_ROCM_PATH is not None, ("compiling HIP sources needs the ROCm "
+        "development files (rocm[devel] or ROCM_PATH); compiling kernels at "
+        "run time with hipRTC doesn't")
     return CUMM_ROCM_PATH
 
 
@@ -409,6 +411,10 @@ def get_hip_archs() -> List[str]:
     spaces, "all" for the default release list), else the local GPUs.
     """
     arch_list = os.getenv("CUMM_HIP_ARCH_LIST", "")
+    if CUMM_ROCM_PATH is None:
+        # a ROCm wheel without the development files only compiles at run
+        # time, for the device's own target
+        return list(CUMM_ROCM_PREBUILT_ARCHS)
     if arch_list.strip().lower() == "all":
         return list(_HIP_ALL_ARCHS)
     if arch_list.strip():
@@ -429,6 +435,9 @@ def get_hip_archs() -> List[str]:
 
 
 def _get_hip_device_cflags() -> List[str]:
+    if CUMM_ROCM_PATH is None:
+        # hipRTC takes only the macros
+        return ["-D__HIP_PLATFORM_AMD__"]
     flags = ["-x", "hip", f"--rocm-path={_get_rocm_path()}", "-fno-gpu-rdc"]
     flags += [f"--offload-arch={a}" for a in get_hip_archs()]
     flags += ["-D__HIP_PLATFORM_AMD__"]
@@ -451,8 +460,31 @@ def get_hip_build_kwargs() -> dict:
     }
 
 
-def _get_hip_include_lib() -> Tuple[List[Path], Path]:
-    root = _get_rocm_path()
+def _find_hip_runtime_include() -> Optional[Path]:
+    """HIP headers next to the hipRTC library of the ROCm runtime (the
+    rocm-sdk-core wheel ships them)."""
+    try:
+        import rocm_sdk
+        for lib in rocm_sdk.find_libraries("hiprtc"):
+            include = lib.parent.parent / "include"
+            if (include / "hip" / "hip_fp16.h").exists():
+                return include
+    except Exception:
+        pass
+    return None
+
+
+def _get_hip_include_lib() -> Tuple[List[Path], Optional[Path]]:
+    if CUMM_ROCM_PATH is None:
+        # a ROCm wheel without the development files: hipRTC builds in
+        # hip_runtime.h but takes hip_fp16.h and hip_bf16.h from the
+        # runtime's headers, and nothing is linked
+        includes = [Path(TENSORVIEW_HIP_SHIM_PATH)]
+        runtime_include = _find_hip_runtime_include()
+        if runtime_include is not None:
+            includes.append(runtime_include)
+        return includes, None
+    root = CUMM_ROCM_PATH
     return [Path(TENSORVIEW_HIP_SHIM_PATH), root / "include"], root / "lib"
 
 
