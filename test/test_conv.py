@@ -549,3 +549,36 @@ def test_int8_inference_conv():
         np.testing.assert_array_equal(out.cpu().numpy(), ref, err_msg=str(desp))
         count += 1
     assert count > 0
+
+
+def test_hip_smem_limit():
+    """conv kernels that need more shared memory than a HIP block can use
+    (64 KiB) are left out by the generators and the kernel module."""
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.conv.bases import NHWC, ConvIterAlgo
+    from cumm.conv.main import (ConvFwdAndBwdInput, ConvMainUnitTest,
+                                gen_gemm_kernels, gen_gemm_params)
+    from cumm.gemm.algospec.core import GemmAlgo
+    if not CUMM_HIP_BUILD:
+        pytest.skip("HIP build only")
+    limit = 64 << 10
+
+    def gen(ts, wts):
+        return gen_gemm_params(ConvFwdAndBwdInput, ts, wts, 2,
+                               ConvIterAlgo.Optimized, 2,
+                               ["f32,f32,f32,f32,f32"], NHWC, NHWC, NHWC,
+                               GemmAlgo.Simt, None)
+
+    assert gen((128, 128, 32), (32, 64, 32)) == []
+    small = gen((128, 128, 16), (32, 64, 16))
+    assert len(small) == 2
+    big = small[0].__class__(2, small[0].op_type, ConvIterAlgo.Optimized,
+                             (128, 128, 32), (32, 64, 32), 2,
+                             "f32,f32,f32,f32,f32", NHWC, NHWC, NHWC,
+                             GemmAlgo.Simt)
+    assert gen_gemm_kernels(big).smem_size > limit
+    assert big.skipped()
+    names = ConvMainUnitTest(small + [big]).ker_names
+    assert names == [gen_gemm_kernels(p).get_algo_name() for p in small]
+    with pytest.raises(ValueError, match="shared memory"):
+        ConvMainUnitTest([big])

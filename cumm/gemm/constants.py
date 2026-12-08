@@ -21,6 +21,8 @@ WARP_SIZE = 32
 OPTIM_ACCESS = 16
 OPTIM_ACCESS_BITS = OPTIM_ACCESS * 8
 SMEM_BANK_SIZE_BITS = 128 * 8
+# shared memory a HIP kernel can use per block; a launch asking for more fails
+HIP_MAX_SMEM_PER_BLOCK = 64 << 10
 
 def kernel_body_guard(arch_num: int, device_guard: Optional[str] = None) -> str:
     """preprocessor condition around generated kernel bodies. device_guard

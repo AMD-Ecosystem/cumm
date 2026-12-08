@@ -270,3 +270,38 @@ def test_matrix_instruction_kernels(algo_name):
         assert count > 0, str(desp)
         if desp.split_k_serial:
             run_gemm_case(lib, desp, 200, 136, 1024, split_k_slices=4)
+
+
+def test_hip_smem_limit():
+    """a HIP block can use at most 64 KiB of shared memory, so the parameter
+    generators and the kernel module leave out kernels that need more; they
+    would fail at launch."""
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.gemm import kernel
+    from cumm.gemm.algospec.core import TensorOp
+    from cumm.gemm.main import (GemmAlgoParams, GemmMainUnitTest,
+                                gen_gemm_kernels, gen_gemm_params)
+    if not CUMM_HIP_BUILD:
+        pytest.skip("HIP build only")
+    limit = 64 << 10
+    # f32 SIMT 128x128x32: 65792 bytes with A row-major, 65536 transposed
+    simt = [
+        GemmAlgoParams((128, 128, 32), (32, 64, 32), 2, "f32,f32,f32,f32,f32",
+                       ta, False, False, kernel.GemmAlgo.Simt)
+        for ta in [False, True]
+    ]
+    assert [gen_gemm_kernels(p).smem_size for p in simt] == [65792, limit]
+    assert [p.skipped() for p in simt] == [True, False]
+    mfma = GemmAlgoParams((128, 128, 64), (64, 64, 64), 2,
+                          "f16,f16,f16,f32,f32", False, False, False,
+                          kernel.GemmAlgo.AmdMfma, TensorOp((16, 16, 16)))
+    assert gen_gemm_kernels(mfma).smem_size > limit
+    assert mfma.skipped()
+    gen = gen_gemm_params((128, 128, 32), (32, 64, 32), 2,
+                          "f32,f32,f32,f32,f32", kernel.GemmAlgo.Simt, None)
+    # 65792, 66048, 65536 and 65792 bytes for the four transposes
+    assert [(p.trans_a, p.trans_b) for p in gen] == [(True, False)]
+    names = GemmMainUnitTest(simt + [mfma]).ker_names
+    assert names == [gen_gemm_kernels(simt[1]).get_algo_name()]
+    with pytest.raises(ValueError, match="shared memory"):
+        GemmMainUnitTest([simt[0], mfma])
