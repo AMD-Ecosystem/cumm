@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from cumm.constants import CUMM_CPU_ONLY_BUILD
-from gpu_utils import (assert_rounded_output, bf16_round, from_tv,
+from gpu_utils import (assert_rounded_output, from_tv, gen_data,
                        rounding_atol, to_tv)
 
 pytestmark = pytest.mark.skipif(CUMM_CPU_ONLY_BUILD,
@@ -88,7 +88,6 @@ def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0, alpha=1.0,
     dtc = dtypes.get_dtype_from_tvdtype(desp.dtype_c)
     dtacc = dtypes.get_dtype_from_tvdtype(desp.dacc)
     dtb = dtypes.get_dtype_from_tvdtype(desp.dtype_b)
-    npa = np.float32 if dta == dtypes.bfloat16 else dtypes.get_npdtype(dta)
     npc = np.float32 if dtc == dtypes.bfloat16 else dtypes.get_npdtype(dtc)
     shuffle = desp.shuffle_type
     ShuffleStrideType = tv.gemm.ShuffleStrideType
@@ -97,12 +96,9 @@ def run_gemm_case(lib, desp, m, n, k, split_k_slices=1, seed=0, alpha=1.0,
         high = 9 if dtc == dtypes.int8 else 3
         def gen(shape):
             return rng.integers(-high + 1, high, size=shape).astype(np.int8)
-    elif dta == dtypes.bfloat16:
-        def gen(shape):
-            return bf16_round(rng.uniform(-1, 1, size=shape))
     else:
         def gen(shape):
-            return rng.uniform(-1, 1, size=shape).astype(npa)
+            return gen_data(rng, shape, dta)
     keep = []
     params = tv.gemm.GemmParams()
     params.algo_desp = desp

@@ -43,12 +43,20 @@ def rounding_eps(dtype):
 
 def gen_data(rng, shape, dtype) -> np.ndarray:
     """uniform(-1, 1) values exactly representable in dtype, as a numpy
-    array (float32 for bfloat16)."""
+    array (float32 for bfloat16).
+
+    On HIP, float16 subnormals are replaced by zero: the f16 MFMA
+    instructions of gfx90a flush subnormal inputs to zero, which moves a
+    result by more than the rounding tolerances allow."""
     from cumm import dtypes
+    from cumm.constants import CUMM_HIP_BUILD
     x = rng.uniform(-1, 1, size=shape)
     if dtype == dtypes.bfloat16:
         return bf16_round(x)
-    return x.astype(dtypes.get_npdtype(dtype))
+    x = x.astype(dtypes.get_npdtype(dtype))
+    if CUMM_HIP_BUILD and dtype == dtypes.float16:
+        x[np.abs(x) < np.finfo(np.float16).tiny] = 0
+    return x
 
 
 def zeros_tv(shape, dtype):
