@@ -524,13 +524,33 @@ def get_hiprtc_hip_include() -> Path:
     the HIP runtime cumm's extension uses, found next to its libraries, else
     those of ROCM_PATH or another found ROCm root if their HIP version is the
     runtime's. Headers of another HIP version compile without a diagnostic
-    and can differ in behavior, so they are refused.
+    and can differ in behavior, so they are refused, and so is a hipRTC
+    library of another release than the runtime's.
     """
     libs, version = _bound_hip_runtime()
     if version is None:
         raise RuntimeError(
             "can't find the HIP runtime library cumm uses, so hipRTC can't be "
             "given its HIP headers")
+    hiprtc = next((lib for lib in libs if "hiprtc" in lib.name), None)
+    runtime = next((lib for lib in libs if "amdhip64" in lib.name), None)
+    hiprtc_str = f" ({hiprtc})" if hiprtc is not None else ""
+    runtime_str = f" ({runtime})" if runtime is not None else ""
+    if hiprtc is not None and (runtime is None or hiprtc.parent != runtime.parent):
+        # hipRTC builds in its own hip_runtime.h, so it must come from the
+        # runtime's release too; hiprtcVersion doesn't tell releases apart
+        hiprtc_include = hiprtc.parent.parent / "include"
+        hiprtc_version = _hip_header_version(hiprtc_include)
+        if hiprtc_version != version:
+            found = (f"HIP {_hip_version_str(hiprtc_version)} headers"
+                     if hiprtc_version is not None else "no HIP headers")
+            raise RuntimeError(
+                f"hipRTC{hiprtc_str} needs the HIP "
+                f"{_hip_version_str(version)} headers of the HIP runtime cumm "
+                f"uses{runtime_str}, but it isn't from the same ROCm release: "
+                f"{found} are next to it, in {hiprtc_include}. Load the hipRTC "
+                "library of the runtime's ROCm release, or none, before "
+                "importing cumm.")
     candidates = [lib.parent.parent / "include" for lib in libs]
     if CUMM_ROCM_PATH is not None:
         candidates.append(CUMM_ROCM_PATH / "include")
@@ -542,11 +562,9 @@ def get_hiprtc_hip_include() -> Path:
         if header_version is not None:
             others.append(f"HIP {_hip_version_str(header_version)} in {include}")
     found = f" (found only {', '.join(others)})" if others else ""
-    hiprtc = next((f" ({lib})" for lib in libs if "hiprtc" in lib.name), "")
-    runtime = next((f" ({lib})" for lib in libs if "amdhip64" in lib.name), "")
     raise RuntimeError(
-        f"hipRTC{hiprtc} needs the HIP {_hip_version_str(version)} headers "
-        f"of the HIP runtime cumm uses{runtime}, and none were found{found}. "
+        f"hipRTC{hiprtc_str} needs the HIP {_hip_version_str(version)} headers "
+        f"of the HIP runtime cumm uses{runtime_str}, and none were found{found}. "
         "Install the ROCm runtime package of the same version in this "
         "Python environment (pip install \"rocm[libraries]\"), or set "
         "ROCM_PATH to a ROCm installation with HIP "
