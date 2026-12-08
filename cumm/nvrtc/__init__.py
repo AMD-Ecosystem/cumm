@@ -341,7 +341,7 @@ def create_nvrtc_code(cus: List[pccm.Class],
     all_includes = [*extern_build_meta.get_global_includes(),
                     *extern_build_meta.get_local_includes()]
     if CUMM_HIP_BUILD and not cpu_code:
-        # hipRTC takes the HIP headers of the loaded runtime, not those of
+        # hipRTC takes the HIP headers of the runtime cumm uses, not those of
         # the ROCm root the kernel flags carry
         hip_includes = [str(p) for p in _get_hip_include_lib()[0]]
         all_includes = [inc for inc in all_includes

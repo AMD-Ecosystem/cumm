@@ -461,40 +461,44 @@ def get_hip_build_kwargs() -> dict:
     }
 
 
-def _loaded_hip_runtime_libs() -> List[Path]:
-    """the HIP runtime and hipRTC libraries of this process: those mapped
-    (Linux), else those of the pip ROCm SDK, which a ROCm wheel preloads."""
-    libs: List[Path] = []
-    if compat.InLinux:
+class _DlInfo(ctypes.Structure):
+    _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p),
+                ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
+
+
+def _get_dladdr():
+    for lib in (None, "libdl.so.2"):
         try:
-            with open("/proc/self/maps") as f:
-                for line in f:
-                    path = Path(line.split(maxsplit=5)[-1].strip())
-                    if (path.name.startswith(("libamdhip64.so", "libhiprtc.so"))
-                            and path not in libs):
-                        libs.append(path)
-        except OSError:
+            return ctypes.CDLL(lib).dladdr
+        except (OSError, TypeError, AttributeError):
             pass
-    if not libs and importlib.util.find_spec("rocm_sdk") is not None:
+    return None
+
+
+def _bound_hip_runtime() -> Tuple[List[Path], Optional[int]]:
+    """the HIP runtime and hipRTC libraries cumm's extension is bound to, and
+    the runtime's HIP version. The extension reports the addresses its own
+    references resolved to, so dladdr names the copies it uses even if the
+    process loaded another ROCm's too; where there is no dladdr (Windows),
+    the libraries are those of the pip ROCm SDK, which a ROCm wheel
+    preloads."""
+    from cumm.core_cc.common import CompileInfo
+    version, runtime_func, hiprtc_func = CompileInfo.get_hip_runtime_info()
+    libs: List[Path] = []
+    dladdr = _get_dladdr()
+    if dladdr is not None:
+        for address in (runtime_func, hiprtc_func):
+            info = _DlInfo()
+            if (address and dladdr(ctypes.c_void_p(address), ctypes.byref(info))
+                    and info.dli_fname):
+                libs.append(Path(os.path.realpath(os.fsdecode(info.dli_fname))))
+    else:
         try:
             import rocm_sdk
             libs = list(rocm_sdk.find_libraries("amdhip64", "hiprtc"))
         except Exception:
             pass
-    return libs
-
-
-def _hip_runtime_version(libs: List[Path]) -> Optional[int]:
-    for lib in libs:
-        if "amdhip64" not in lib.name:
-            continue
-        try:
-            version = ctypes.c_int()
-            if ctypes.CDLL(str(lib)).hipRuntimeGetVersion(ctypes.byref(version)) == 0:
-                return version.value
-        except Exception:
-            pass
-    return None
+    return libs, (version if version >= 0 else None)
 
 
 def _hip_header_version(include: Path) -> Optional[int]:
@@ -517,17 +521,16 @@ def _hip_version_str(version: int) -> str:
 
 def get_hiprtc_hip_include() -> Path:
     """HIP headers for hipRTC, which builds in hip_runtime.h only: those of
-    the HIP runtime this process loaded, found next to its libraries, else
+    the HIP runtime cumm's extension uses, found next to its libraries, else
     those of ROCM_PATH or another found ROCm root if their HIP version is the
     runtime's. Headers of another HIP version compile without a diagnostic
     and can differ in behavior, so they are refused.
     """
-    libs = _loaded_hip_runtime_libs()
-    version = _hip_runtime_version(libs)
+    libs, version = _bound_hip_runtime()
     if version is None:
         raise RuntimeError(
-            "can't find the HIP runtime library loaded by cumm, so hipRTC "
-            "can't be given its HIP headers")
+            "can't find the HIP runtime library cumm uses, so hipRTC can't be "
+            "given its HIP headers")
     candidates = [lib.parent.parent / "include" for lib in libs]
     if CUMM_ROCM_PATH is not None:
         candidates.append(CUMM_ROCM_PATH / "include")
@@ -539,12 +542,15 @@ def get_hiprtc_hip_include() -> Path:
         if header_version is not None:
             others.append(f"HIP {_hip_version_str(header_version)} in {include}")
     found = f" (found only {', '.join(others)})" if others else ""
+    hiprtc = next((f" ({lib})" for lib in libs if "hiprtc" in lib.name), "")
+    runtime = next((f" ({lib})" for lib in libs if "amdhip64" in lib.name), "")
     raise RuntimeError(
-        f"hipRTC needs the HIP {_hip_version_str(version)} headers of the "
-        f"loaded HIP runtime ({libs[0]}), and none were found{found}. Install "
-        "the ROCm runtime package of the same version in this Python "
-        "environment (pip install \"rocm[libraries]\"), or set ROCM_PATH to "
-        f"a ROCm installation with HIP {_hip_version_str(version)} headers.")
+        f"hipRTC{hiprtc} needs the HIP {_hip_version_str(version)} headers "
+        f"of the HIP runtime cumm uses{runtime}, and none were found{found}. "
+        "Install the ROCm runtime package of the same version in this "
+        "Python environment (pip install \"rocm[libraries]\"), or set "
+        "ROCM_PATH to a ROCm installation with HIP "
+        f"{_hip_version_str(version)} headers.")
 
 
 def _get_hip_include_lib() -> Tuple[List[Path], Optional[Path]]:
@@ -741,6 +747,11 @@ class _CudaInclude(pccm.Class):
             self.add_include("cuda.h")
             self.build_meta.add_private_includes(include)
 
+class _HipRTCInclude(pccm.Class):
+    def __init__(self):
+        super().__init__()
+        self.add_include("cstdint", "hip/hiprtc.h")
+
 class CompileInfo(pccm.Class):
     def __init__(self):
         super().__init__()
@@ -802,6 +813,28 @@ class CompileInfo(pccm.Class):
         code = pccm.code()
         code.raw(f"return {'true' if CUMM_HIP_BUILD else 'false'};")
         return code.ret("bool")
+
+    @pccm.pybind.mark
+    @pccm.static_function
+    def get_hip_runtime_info(self):
+        # HIP runtime version and the addresses this module's references to
+        # hipRuntimeGetVersion and hiprtcCreateProgram resolved to, which
+        # name the HIP runtime and hipRTC libraries it uses; (-1, 0, 0) off HIP
+        code = pccm.code()
+        if not CUMM_HIP_BUILD:
+            code.raw(f"return std::make_tuple(-1, size_t(0), size_t(0));")
+            return code.ret("std::tuple<int, size_t, size_t>")
+        code.add_dependency(_CudaInclude, _HipRTCInclude)
+        code.raw(f"""
+        int version = -1;
+        if (hipRuntimeGetVersion(&version) != hipSuccess) {{
+          version = -1;
+        }}
+        return std::make_tuple(
+            version, size_t(reinterpret_cast<std::uintptr_t>(&hipRuntimeGetVersion)),
+            size_t(reinterpret_cast<std::uintptr_t>(&hiprtcCreateProgram)));
+        """)
+        return code.ret("std::tuple<int, size_t, size_t>")
 
     @pccm.pybind.mark
     @pccm.static_function
