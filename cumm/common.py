@@ -14,6 +14,7 @@
 
 import collections
 import ctypes
+import functools
 import importlib.util
 import os
 import re
@@ -519,13 +520,45 @@ def _hip_version_str(version: int) -> str:
             f"{version % 100000}")
 
 
+# hipRTC predefines its release's HIP_VERSION_MAJOR/MINOR/PATCH, with no header
+_HIPRTC_VERSION_SRC = (
+    b"#define CUMM_STR_(x) #x\n"
+    b"#define CUMM_STR(x) CUMM_STR_(x)\n"
+    b"#pragma message(\"cumm_hiprtc_version \" CUMM_STR(HIP_VERSION_MAJOR) \" \" "
+    b"CUMM_STR(HIP_VERSION_MINOR) \" \" CUMM_STR(HIP_VERSION_PATCH))\n")
+
+
+@functools.lru_cache(maxsize=None)
+def _hiprtc_hip_version(hiprtc: Path) -> Optional[int]:
+    """HIP version of the release of a hipRTC library, from a header-less
+    compile (hiprtcVersion doesn't tell releases apart)."""
+    lib = ctypes.CDLL(str(hiprtc))
+    prog = ctypes.c_void_p()
+    if lib.hiprtcCreateProgram(ctypes.byref(prog), _HIPRTC_VERSION_SRC,
+                               b"cumm_hiprtc_version.hip", 0, None, None) != 0:
+        return None
+    try:
+        lib.hiprtcCompileProgram(prog, 0, None)
+        size = ctypes.c_size_t(0)
+        lib.hiprtcGetProgramLogSize(prog, ctypes.byref(size))
+        log = ctypes.create_string_buffer(size.value + 1)
+        lib.hiprtcGetProgramLog(prog, log)
+    finally:
+        lib.hiprtcDestroyProgram(ctypes.byref(prog))
+    m = re.search(rb"cumm_hiprtc_version (\d+) (\d+) (\d+)", log.value)
+    if m is None:
+        return None
+    major, minor, patch = (int(g) for g in m.groups())
+    return major * 10000000 + minor * 100000 + patch
+
+
 def get_hiprtc_hip_include() -> Path:
     """HIP headers for hipRTC, which builds in hip_runtime.h only: those of
     the HIP runtime cumm's extension uses, found next to its libraries, else
     those of ROCM_PATH or another found ROCm root if their HIP version is the
-    runtime's. Headers of another HIP version compile without a diagnostic
-    and can differ in behavior, so they are refused, and so is a hipRTC
-    library of another release than the runtime's.
+    runtime's. Headers of another HIP version compile without an error and
+    can differ in behavior, so they are refused, and so is a hipRTC library
+    of another release than the runtime's.
     """
     libs, version = _bound_hip_runtime()
     if version is None:
@@ -536,21 +569,22 @@ def get_hiprtc_hip_include() -> Path:
     runtime = next((lib for lib in libs if "amdhip64" in lib.name), None)
     hiprtc_str = f" ({hiprtc})" if hiprtc is not None else ""
     runtime_str = f" ({runtime})" if runtime is not None else ""
-    if hiprtc is not None and (runtime is None or hiprtc.parent != runtime.parent):
-        # hipRTC builds in its own hip_runtime.h, so it must come from the
-        # runtime's release too; hiprtcVersion doesn't tell releases apart
-        hiprtc_include = hiprtc.parent.parent / "include"
-        hiprtc_version = _hip_header_version(hiprtc_include)
-        if hiprtc_version != version:
-            found = (f"HIP {_hip_version_str(hiprtc_version)} headers"
-                     if hiprtc_version is not None else "no HIP headers")
+    if hiprtc is not None:
+        hiprtc_version = _hiprtc_hip_version(hiprtc)
+        if hiprtc_version is None:
             raise RuntimeError(
-                f"hipRTC{hiprtc_str} needs the HIP "
-                f"{_hip_version_str(version)} headers of the HIP runtime cumm "
-                f"uses{runtime_str}, but it isn't from the same ROCm release: "
-                f"{found} are next to it, in {hiprtc_include}. Load the hipRTC "
-                "library of the runtime's ROCm release, or none, before "
-                "importing cumm.")
+                f"hipRTC{hiprtc_str} didn't report its HIP version in a test "
+                "compile, so cumm can't tell whether it is from the ROCm "
+                f"release of the HIP runtime cumm uses{runtime_str}")
+        if hiprtc_version != version:
+            raise RuntimeError(
+                f"hipRTC{hiprtc_str} is from HIP "
+                f"{_hip_version_str(hiprtc_version)}, but the HIP runtime "
+                f"cumm uses{runtime_str} is from HIP "
+                f"{_hip_version_str(version)}. hipRTC builds in its own "
+                "hip_runtime.h, so it must come from the runtime's ROCm "
+                "release: load that release's hipRTC library, or none, "
+                "before importing cumm.")
     candidates = [lib.parent.parent / "include" for lib in libs]
     if CUMM_ROCM_PATH is not None:
         candidates.append(CUMM_ROCM_PATH / "include")
