@@ -943,6 +943,7 @@ class GemmKernel(GemmComponentBase):
                         semaphore.release(lock);
                     }}
                     """)
+        constants.add_hip_target_trap(code, self.device_guard)
         with code.macro_else_():
             code.raw(f"""
             tv::printf2_once("this arch isn't supported!");

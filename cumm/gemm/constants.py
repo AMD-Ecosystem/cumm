@@ -33,6 +33,17 @@ def kernel_body_guard(arch_num: int, device_guard: Optional[str] = None) -> str:
     return f"defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= {arch_num})"
 
 
+def add_hip_target_trap(code, device_guard: Optional[str]) -> None:
+    """#elif branch after kernel_body_guard for the HIP device pass of a
+    target the kernel's instructions don't exist on."""
+    if CUMM_HIP_BUILD and device_guard:
+        with code.macro_block("#elif defined(__HIP_DEVICE_COMPILE__)"):
+            code.raw("""
+            // kernel selection never picks this family here; fail loudly instead of leaving the output unwritten
+            __builtin_trap();
+            """)
+
+
 def add_hip_launch_bounds(code, num_threads: int) -> None:
     """without launch bounds HIP-clang assumes 1024-thread blocks and limits
     the registers of every kernel to fit them."""
