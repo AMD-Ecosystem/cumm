@@ -20,6 +20,7 @@ import ctypes
 from cumm import PACKAGE_ROOT
 from cumm import tensorview as tv
 from cumm.common import TensorViewKernel, _get_cuda_include_lib
+from cumm.common import _get_hip_include_lib, get_hiprtc_hip_include
 from cumm.constants import CUMM_HIP_BUILD
 from cumm.core_cc.tensorview_bind import Tensor
 import numpy as np
@@ -334,8 +335,17 @@ def create_nvrtc_code(cus: List[pccm.Class],
     
     opts = _unique_list_keep_order(opts)
     includes: List[str] = []
-    for inc in [*extern_build_meta.get_global_includes(),
-                *extern_build_meta.get_local_includes()]:
+    all_includes = [*extern_build_meta.get_global_includes(),
+                    *extern_build_meta.get_local_includes()]
+    if CUMM_HIP_BUILD and not cpu_code:
+        # hipRTC takes the HIP headers of the loaded runtime, not those of
+        # the ROCm root the kernel flags carry
+        hip_includes = [str(p) for p in _get_hip_include_lib()[0]]
+        all_includes = [inc for inc in all_includes
+                        if str(inc) not in hip_includes]
+        all_includes = [*hip_includes[:1], str(get_hiprtc_hip_include()),
+                        *all_includes]
+    for inc in all_includes:
         if CUMM_HIP_BUILD and not cpu_code:
             opts.append(f"-I{inc}")
         else:

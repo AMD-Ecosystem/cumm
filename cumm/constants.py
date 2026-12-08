@@ -16,6 +16,7 @@ import importlib.util
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -111,6 +112,12 @@ elif TENSORVIEW_IS_ROCM_PREBUILT:
     if len(_marker_lines) > 1 and re.match(r"^\d+\.\d+$", _marker_lines[1].strip()):
         _major, _minor = _marker_lines[1].strip().split(".")
         CUMM_ROCM_BUILD_VERSION = (int(_major), int(_minor))
+    if (CUMM_ROCM_PATH is not None and CUMM_ROCM_BUILD_VERSION is not None
+            and _read_rocm_version(CUMM_ROCM_PATH) != CUMM_ROCM_BUILD_VERSION):
+        warnings.warn(
+            "ignoring the ROCm installation at {}: this cumm was built with "
+            "ROCm {}.{}".format(CUMM_ROCM_PATH, *CUMM_ROCM_BUILD_VERSION))
+        CUMM_ROCM_PATH = None
 else:
     _has_nvcc = False
     if _CUMM_ROCM_ENV != "1":

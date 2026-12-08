@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import collections
+import ctypes
 import importlib.util
 import os
 import re
@@ -460,30 +461,98 @@ def get_hip_build_kwargs() -> dict:
     }
 
 
-def _find_hip_runtime_include() -> Optional[Path]:
-    """HIP headers next to the hipRTC library of the ROCm runtime (the
-    rocm-sdk-core wheel ships them)."""
-    try:
-        import rocm_sdk
-        for lib in rocm_sdk.find_libraries("hiprtc"):
-            include = lib.parent.parent / "include"
-            if (include / "hip" / "hip_fp16.h").exists():
-                return include
-    except Exception:
-        pass
+def _loaded_hip_runtime_libs() -> List[Path]:
+    """the HIP runtime and hipRTC libraries of this process: those mapped
+    (Linux), else those of the pip ROCm SDK, which a ROCm wheel preloads."""
+    libs: List[Path] = []
+    if compat.InLinux:
+        try:
+            with open("/proc/self/maps") as f:
+                for line in f:
+                    path = Path(line.split(maxsplit=5)[-1].strip())
+                    if (path.name.startswith(("libamdhip64.so", "libhiprtc.so"))
+                            and path not in libs):
+                        libs.append(path)
+        except OSError:
+            pass
+    if not libs and importlib.util.find_spec("rocm_sdk") is not None:
+        try:
+            import rocm_sdk
+            libs = list(rocm_sdk.find_libraries("amdhip64", "hiprtc"))
+        except Exception:
+            pass
+    return libs
+
+
+def _hip_runtime_version(libs: List[Path]) -> Optional[int]:
+    for lib in libs:
+        if "amdhip64" not in lib.name:
+            continue
+        try:
+            version = ctypes.c_int()
+            if ctypes.CDLL(str(lib)).hipRuntimeGetVersion(ctypes.byref(version)) == 0:
+                return version.value
+        except Exception:
+            pass
     return None
+
+
+def _hip_header_version(include: Path) -> Optional[int]:
+    header = include / "hip" / "hip_version.h"
+    if not header.exists():
+        return None
+    text = header.read_text()
+    parts = [re.search(rf"#define\s+HIP_VERSION_{p}\s+(\d+)", text)
+             for p in ("MAJOR", "MINOR", "PATCH")]
+    if not all(parts):
+        return None
+    major, minor, patch = (int(m.group(1)) for m in parts)
+    return major * 10000000 + minor * 100000 + patch
+
+
+def _hip_version_str(version: int) -> str:
+    return (f"{version // 10000000}.{version // 100000 % 100}."
+            f"{version % 100000}")
+
+
+def get_hiprtc_hip_include() -> Path:
+    """HIP headers for hipRTC, which builds in hip_runtime.h only: those of
+    the HIP runtime this process loaded, found next to its libraries, else
+    those of ROCM_PATH or another found ROCm root if their HIP version is the
+    runtime's. Headers of another HIP version compile without a diagnostic
+    and can differ in behavior, so they are refused.
+    """
+    libs = _loaded_hip_runtime_libs()
+    version = _hip_runtime_version(libs)
+    if version is None:
+        raise RuntimeError(
+            "can't find the HIP runtime library loaded by cumm, so hipRTC "
+            "can't be given its HIP headers")
+    candidates = [lib.parent.parent / "include" for lib in libs]
+    if CUMM_ROCM_PATH is not None:
+        candidates.append(CUMM_ROCM_PATH / "include")
+    others: List[str] = []
+    for include in candidates:
+        header_version = _hip_header_version(include)
+        if header_version == version:
+            return include
+        if header_version is not None:
+            others.append(f"HIP {_hip_version_str(header_version)} in {include}")
+    found = f" (found only {', '.join(others)})" if others else ""
+    raise RuntimeError(
+        f"hipRTC needs the HIP {_hip_version_str(version)} headers of the "
+        f"loaded HIP runtime ({libs[0]}), and none were found{found}. Install "
+        "the ROCm runtime package of the same version in this Python "
+        "environment (pip install \"rocm[libraries]\"), or set ROCM_PATH to "
+        f"a ROCm installation with HIP {_hip_version_str(version)} headers.")
 
 
 def _get_hip_include_lib() -> Tuple[List[Path], Optional[Path]]:
     if CUMM_ROCM_PATH is None:
-        # a ROCm wheel without the development files: hipRTC builds in
-        # hip_runtime.h but takes hip_fp16.h and hip_bf16.h from the
-        # runtime's headers, and nothing is linked
-        includes = [Path(TENSORVIEW_HIP_SHIM_PATH)]
-        runtime_include = _find_hip_runtime_include()
-        if runtime_include is not None:
-            includes.append(runtime_include)
-        return includes, None
+        # a ROCm wheel without the development files compiles nothing but
+        # hipRTC kernels (whose HIP headers come from the runtime, see
+        # get_hiprtc_hip_include) and links nothing
+        return [Path(TENSORVIEW_HIP_SHIM_PATH)], None
     root = CUMM_ROCM_PATH
     return [Path(TENSORVIEW_HIP_SHIM_PATH), root / "include"], root / "lib"
 
