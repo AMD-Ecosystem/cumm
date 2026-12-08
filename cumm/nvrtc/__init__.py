@@ -36,6 +36,9 @@ if compat.InWindows:
 
 
 def get_cudadevrt_path():
+    if CUMM_HIP_BUILD:
+        # HIP has no device runtime library to link
+        return None
     _, lib64 = _get_cuda_include_lib()
     _cudadevrt_path_candidates = [
         PACKAGE_ROOT / "lib" / _cudadevrt_libname,  # pip package
