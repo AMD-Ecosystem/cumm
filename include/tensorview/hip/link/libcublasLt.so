@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* GNU ld script: on HIP builds, -lcublasLt links hipBLASLt, which the
+   cublasLt.h shim maps the cuBLASLt API to. */
+INPUT(-lhipblaslt)
