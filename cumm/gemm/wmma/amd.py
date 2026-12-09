@@ -16,8 +16,13 @@ The kernels load K = 8 * (l / 16) + i into element i of both A and B instead
 (rocWMMA's order); the product only needs A and B to agree on which K each
 element holds, so any order shared by both gives the same D.
 gfx1250 (__builtin_amdgcn_wmma_f32_16x16x32_{f16,bf16}, not in the
-calculator): elements 0-7 are loaded as on gfx12 and elements 8-15 of both A
-and B are zero, so each instruction covers one 16-K step; D is as on gfx12.
+calculator): 16 operand elements per lane, paired between A and B by lane
+half and element as on gfx12, and D as on gfx12. When the tile K is a
+multiple of 64, one instruction covers a 32-K step: elements 0-7 hold
+K = 8 * (l / 16) + i and elements 8-15 hold K = 16 + 8 * (l / 16) + i, so the
+warp takes half as many K steps as on gfx11 and gfx12 (k_steps). Otherwise
+elements 8-15 are zero and each instruction covers one 16-K step: the block
+pipeline needs an even number of steps, at least two, per tile.
 """
 
 from typing import Tuple
@@ -47,7 +52,8 @@ class WarpMmaAmd(bases.WarpMma):
     C/D fragment: blocks_m x blocks_n x acc_per_block (block-row major).
     """
     def __init__(self, family: str, warp_tile_shape: Tuple[int, int, int],
-                 dtype_ab: dtypes.DType, dtype_acc: dtypes.DType):
+                 dtype_ab: dtypes.DType, dtype_acc: dtypes.DType,
+                 tile_k: int):
         super().__init__()
         self.add_dependency(TensorViewNVRTC)
         assert family in ("mfma", "wmma")
@@ -59,13 +65,17 @@ class WarpMmaAmd(bases.WarpMma):
         self.blocks_m = warp_tile_shape[0] // 16
         self.blocks_n = warp_tile_shape[1] // 16
         self.inst_k = 16
+        self.tile_k = tile_k
+        # gfx1250 steps K by 32 when that still gives an even number of
+        # steps per tile
+        self.k32_step = family == "wmma" and tile_k % 64 == 0
         if family == "mfma":
             self.kpack = 4
             self.acc_per_block = 4
             self.arch_guard = MFMA_ARCH_GUARD
         else:
-            # room for gfx11's 16 operand values; gfx12 and gfx1250 use
-            # the first 8
+            # room for 16 operand values: gfx11's, or gfx1250's in a 32-K
+            # step; gfx12 uses the first 8
             self.kpack = 16
             self.acc_per_block = 8
             self.arch_guard = WMMA_ARCH_GUARD
@@ -127,11 +137,22 @@ class WarpMmaAmd(bases.WarpMma):
         # one __bf16 vectors
         k32_elem = "_Float16" if self.dtype_ab == dtypes.float16 else "__bf16"
         acc = self.acc_per_block
+        k32_operand = 16 if self.k32_step else 8
+        if self.k32_step:
+            k32_call = (f"c = __builtin_amdgcn_wmma_f32_16x16x32_{name}("
+                        "false, a[i], false, b[j], (short)0, c, false, false);")
+        else:
+            k32_call = f"""const operand_t zero = {{}};
+                c = __builtin_amdgcn_wmma_f32_16x16x32_{name}(false,
+                    __builtin_shufflevector(a[i], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                    false,
+                    __builtin_shufflevector(b[j], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                    (short)0, c, false, false);"""
         code.raw(f"""
         D = C;
         #if defined(__HIP_DEVICE_COMPILE__) && ({self.arch_guard})
         #if {WMMA_K32_GUARD}
-        constexpr int kOperand = 8;
+        constexpr int kOperand = {k32_operand};
         typedef {k32_elem} elem_t;
         #elif {WMMA_GFX12_GUARD}
         constexpr int kOperand = 8;
@@ -159,12 +180,7 @@ class WarpMmaAmd(bases.WarpMma):
                 acc_t c;
                 __builtin_memcpy(&c, &D[(i * {self.blocks_n} + j) * {acc}], sizeof(c));
         #if {WMMA_K32_GUARD}
-                const operand_t zero = {{}};
-                c = __builtin_amdgcn_wmma_f32_16x16x32_{name}(false,
-                    __builtin_shufflevector(a[i], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-                    false,
-                    __builtin_shufflevector(b[j], zero, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-                    (short)0, c, false, false);
+                {k32_call}
         #elif {WMMA_GFX12_GUARD}
                 c = __builtin_amdgcn_wmma_f32_16x16x16_{name}_w32_gfx12(a[i], b[j], c);
         #else
@@ -176,3 +192,36 @@ class WarpMmaAmd(bases.WarpMma):
         #endif
         """)
         return code
+
+
+class WarpWmmaAmd(WarpMmaAmd):
+    """WMMA: the number of warp K steps per tile depends on the device pass."""
+    def __init__(self, warp_tile_shape: Tuple[int, int, int],
+                 dtype_ab: dtypes.DType, dtype_acc: dtypes.DType,
+                 tile_k: int):
+        super().__init__("wmma", warp_tile_shape, dtype_ab, dtype_acc, tile_k)
+
+    # pccm collects the functions a class defines itself
+    @pccm.cuda.member_function(name="operator()",
+                               device=True,
+                               forceinline=True)
+    def call_operator(self):
+        return super().call_operator()
+
+    @pccm.cuda.static_function(host=True,
+                               device=True,
+                               forceinline=True,
+                               constexpr=True)
+    def k_steps(self):
+        code = pccm.code()
+        if self.k32_step:
+            code.raw(f"""
+            #if {WMMA_K32_GUARD}
+            return {self.tile_k // 32};
+            #else
+            return {self.tile_k // self.inst_k};
+            #endif
+            """)
+        else:
+            code.raw(f"return {self.tile_k // self.inst_k};")
+        return code.ret("int")

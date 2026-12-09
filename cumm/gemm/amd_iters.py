@@ -14,7 +14,7 @@ from cumm import dtypes
 from cumm.common import GemmBasicKernel, TensorViewNVRTC
 from cumm.gemm import bases, thread_map
 from cumm.gemm.core import MetaArray, seq
-from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD
+from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD, WMMA_K32_GUARD
 
 
 def amd_smem_ld(tile_k: int, num_stage: int, dtype: dtypes.DType) -> int:
@@ -138,16 +138,18 @@ class AmdWarpIterator(bases.GemmWarpIterator):
     """
     def __init__(self, dtype: dtypes.DType, warp_rows: int, tile_k: int,
                  num_stage: int, inst_k: int, kpack: int,
-                 rdna_layouts: bool = False):
+                 rdna_layouts: bool = False, k32_step: bool = False):
         self.warp_rows = warp_rows
         self.inst_k = inst_k
         self.kpack = kpack
         # WMMA: gfx11 lanes hold all 16 K values of their row (lanes
         # 16-31 repeat lanes 0-15), gfx12 and gfx1250 lanes hold 8, loaded
         # as K = 8 * (l / 16) .. + 7 in A and B alike (see wmma/amd.py).
-        # The fragment has room for 16 per block; gfx12 and gfx1250 use the
-        # first 8.
+        # With k32_step, a gfx1250 step covers 32 K: lanes also hold
+        # K = 16 + 8 * (l / 16) .. + 7. The fragment has room for 16 per
+        # block; gfx12, and gfx1250 without k32_step, use the first 8.
         self.rdna_layouts = rdna_layouts
+        self.k32_step = k32_step
         if rdna_layouts:
             assert kpack == 16 and inst_k == 16 and dtype.itemsize() == 2
         self.num_blocks = warp_rows // 16
@@ -189,9 +191,25 @@ class AmdWarpIterator(bases.GemmWarpIterator):
         code = pccm.code()
         code.arg("frag", f"{self.fragment_t}&")
         if self.rdna_layouts:
-            # 16-byte pieces: two per block on gfx11, one on gfx12 and gfx1250
+            # 16-byte pieces: two per block on gfx11 and in a gfx1250 32-K
+            # step, one on gfx12
             code.raw(f"""
             auto frag_ptr = reinterpret_cast<int4*>(&frag);
+            """)
+            if self.k32_step:
+                code.raw(f"""
+                #if {WMMA_K32_GUARD}
+                TV_PRAGMA_UNROLL
+                for (int i = 0; i < {self.num_blocks}; ++i){{
+                    TV_PRAGMA_UNROLL
+                    for (int p = 0; p < 2; ++p){{
+                        frag_ptr[i * 2 + p] = *reinterpret_cast<const int4*>(
+                            pointer_ + i * {16 * self.ld} + k_index_ * 32 + p * 16);
+                    }}
+                }}
+                #else
+                """)
+            code.raw(f"""
             #if {WMMA_GFX12_GUARD}
             constexpr int kPieces = 1;
             #else
@@ -206,6 +224,8 @@ class AmdWarpIterator(bases.GemmWarpIterator):
                 }}
             }}
             """)
+            if self.k32_step:
+                code.raw("#endif")
             return code
         code.raw(f"""
         auto frag_ptr = reinterpret_cast<{self.access_pointer}>(&frag);

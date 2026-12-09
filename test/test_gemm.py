@@ -246,6 +246,15 @@ def _matrix_params(algo):
     res += gen_shuffle_params((64, 64, 32), (32, 32, 32),
                               ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"],
                               2, algo, top)
+    if algo == kernel.GemmAlgo.AmdWmma:
+        # tile K 64 takes two 32-K steps on gfx1250 (four 16-K steps on
+        # gfx11 and gfx12)
+        for ds, ta, tb in [("f16,f16,f16,f32,f32", False, False),
+                           ("f16,f16,f16,f32,f32", True, True),
+                           ("bf16,bf16,f32,f32,f32", False, True)]:
+            res.append(
+                GemmAlgoParams((64, 64, 64), (32, 32, 64), 2, ds, ta, tb,
+                               False, algo, top))
     return res
 
 

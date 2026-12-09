@@ -21,7 +21,7 @@ from cumm.gemm.bases import (GemmApply, GemmInputIterator,
                              GemmOutputOp, GemmOutSmemLoader,
                              GemmOutWarpIterator)
 from cumm.gemm.core import MetaArray, seq
-from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD, WarpMmaAmd
+from cumm.gemm.wmma.amd import WMMA_GFX12_GUARD, WarpMmaAmd, WarpWmmaAmd
 
 from .core import GemmAlgo, ShuffleStrideType, TensorOp
 
@@ -156,9 +156,13 @@ class MmaAmd(bases.Mma):
         self.warp_count = self.warp_count_shape.prod()
         self.num_threads = self.warp_count * warp_size
         self._partk = self.warp_count_shape[2]
-        self._warp_mma = WarpMmaAmd(family, warp_tile_shape, dtype_a,
-                                    dtype_acc)
         tile_k = tile_shape[2]
+        if family == "wmma":
+            self._warp_mma = WarpWmmaAmd(warp_tile_shape, dtype_a, dtype_acc,
+                                         tile_k)
+        else:
+            self._warp_mma = WarpMmaAmd(family, warp_tile_shape, dtype_a,
+                                        dtype_acc, tile_k)
         self._smem_iter_a = AmdSmemIterator(dtype_a, input_spec.tmap_a,
                                             input_spec.input_tile_shape_a,
                                             input_spec.input_sub_tile_shape_a,
@@ -173,10 +177,10 @@ class MmaAmd(bases.Mma):
         rdna = family == "wmma"
         self._warp_iter_a = AmdWarpIterator(dtype_a, warp_tile_shape[0],
                                             tile_k, num_stage, wm.inst_k,
-                                            wm.kpack, rdna)
+                                            wm.kpack, rdna, wm.k32_step)
         self._warp_iter_b = AmdWarpIterator(dtype_b, warp_tile_shape[1],
                                             tile_k, num_stage, wm.inst_k,
-                                            wm.kpack, rdna)
+                                            wm.kpack, rdna, wm.k32_step)
         # the shared memory storage is sized as (K * stages) x (rows + pad);
         # choose pad so it holds rows x (K * stages + K padding).
         k_total = tile_k * num_stage
@@ -187,7 +191,11 @@ class MmaAmd(bases.Mma):
 
         self._padding_mn = seq(rows_pad(tile_shape[0], dtype_a),
                                rows_pad(tile_shape[1], dtype_b))
-        self._num_warp_mma_iters = tile_k // wm.inst_k
+        if rdna:
+            # C++: the step count differs between the device passes
+            self._num_warp_mma_iters = "WarpMma::k_steps()"
+        else:
+            self._num_warp_mma_iters = tile_k // wm.inst_k
         self._accumulator_size = (wm.blocks_m * wm.blocks_n *
                                   wm.acc_per_block)
 

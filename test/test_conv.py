@@ -59,7 +59,7 @@ def matrix_conv_params(algo):
     from cumm.conv.bases import NHWC, ConvIterAlgo
     from cumm.conv.main import (ConvFwd, ConvFwdAndBwdInput, gen_gemm_params,
                                 gen_spwgrad_params)
-    from cumm.gemm.algospec.core import TensorOp
+    from cumm.gemm.algospec.core import GemmAlgo, TensorOp
     top = TensorOp((16, 16, 16))
     res = []
     res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32), 2,
@@ -69,6 +69,12 @@ def matrix_conv_params(algo):
     res += gen_gemm_params(ConvFwd, (64, 64, 32), (32, 32, 32), 2,
                            ConvIterAlgo.Optimized, 2, ["f16,f16,f32,f32,f32"],
                            NHWC, NHWC, NHWC, algo, top)
+    if algo == GemmAlgo.AmdWmma:
+        # two 32-K steps per tile on gfx1250
+        res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 64), (32, 32, 64),
+                               2, ConvIterAlgo.Optimized, 2,
+                               ["f16,f16,f16,f32,f32"], NHWC, NHWC, NHWC, algo,
+                               top)
     for ds in ["f16,f16,f16,f32,f32", "bf16,bf16,bf16,f32,f32"]:
         res += gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32),
                                SPARSE_NDIM, ConvIterAlgo.Optimized, 2, ds,
