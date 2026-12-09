@@ -393,12 +393,11 @@ struct NumericConverter<int8_t, float, FloatRoundStyle::round_toward_zero> {
   }
 };
 
-#if defined(__HIPCC__)
-// The HIP host pass of host and device callers (the int8 epilogue with an f16
+// The host pass of host and device callers (the int8 epilogue with an f16
 // compute type) instantiates these; same results as the device pass and as
 // CUDA's cvt.{rni,rzi}.sat.s8.f32: NaN gives 0, ties round to even.
 template <FloatRoundStyle Round>
-struct HipHostFloatToInt8Saturate {
+struct HostFloatToInt8Saturate {
   static int8_t convert(float s) {
     if (std::isnan(s)) {
       return 0;
@@ -421,7 +420,7 @@ struct NumericConverter<int8_t, half_t, FloatRoundStyle::round_to_nearest> {
   static FloatRoundStyle const round_style = FloatRoundStyle::round_to_nearest;
 
   static result_type convert(source_type const & s) {
-    return HipHostFloatToInt8Saturate<round_style>::convert(float(s));
+    return HostFloatToInt8Saturate<round_style>::convert(float(s));
   }
 
   result_type operator()(source_type const &s) {
@@ -436,14 +435,13 @@ struct NumericConverter<int8_t, half_t, FloatRoundStyle::round_toward_zero> {
   static FloatRoundStyle const round_style = FloatRoundStyle::round_toward_zero;
 
   static result_type convert(source_type const & s) {
-    return HipHostFloatToInt8Saturate<round_style>::convert(float(s));
+    return HostFloatToInt8Saturate<round_style>::convert(float(s));
   }
 
   result_type operator()(source_type const &s) {
     return convert(s);
   }
 };
-#endif
 
 #endif
 
