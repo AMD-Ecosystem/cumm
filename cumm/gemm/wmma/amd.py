@@ -200,6 +200,8 @@ class WarpWmmaAmd(WarpMmaAmd):
                  dtype_ab: dtypes.DType, dtype_acc: dtypes.DType,
                  tile_k: int):
         super().__init__("wmma", warp_tile_shape, dtype_ab, dtype_acc, tile_k)
+        # pccm records dependencies per class, as it does functions
+        self.add_dependency(TensorViewNVRTC)
 
     # pccm collects the functions a class defines itself
     @pccm.cuda.member_function(name="operator()",
