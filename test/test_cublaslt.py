@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """a matmul written against the cuBLASLt API (hipBLASLt on HIP, through the
-cublasLt.h shim and the cublasLt library name), compared with numpy, for
-the type combinations spconv's cuBLASLt matmul uses.
+cublasLt.h shim), compared with numpy, for the type combinations spconv's
+cuBLASLt matmul uses.
 
 Set CUMM_TEST_BUILD_DIR to keep the built module between runs.
 """
@@ -28,7 +28,9 @@ class CublasLtTest(pccm.Class):
         super().__init__()
         from cumm.common import TensorView
         self.add_dependency(TensorView)
-        self.build_meta.add_libraries("cublasLt")
+        from cumm.constants import CUMM_HIP_BUILD
+        self.build_meta.add_libraries(
+            "hipblaslt" if CUMM_HIP_BUILD else "cublasLt")
         self.add_include("cublasLt.h")
 
     @pccm.pybind.mark

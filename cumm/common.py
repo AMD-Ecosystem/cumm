@@ -351,9 +351,6 @@ def _get_cuda_include_lib():
 # HIP (ROCm) build support. Kernels keep their CUDA spelling; the headers in
 # tensorview/hip/shim stand in for the CUDA headers and map them to HIP.
 TENSORVIEW_HIP_SHIM_PATH = str(Path(TENSORVIEW_INCLUDE_PATH) / "tensorview" / "hip" / "shim")
-# library names of the shim headers: libcublasLt.so is a linker script for
-# hipBLASLt
-TENSORVIEW_HIP_LINK_PATH = str(Path(TENSORVIEW_INCLUDE_PATH) / "tensorview" / "hip" / "link")
 
 _HIP_ALL_ARCHS = [
     "gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1102", "gfx1151",
@@ -683,7 +680,6 @@ class CUDALibs(pccm.Class):
             if CUMM_HIP_BUILD:
                 self.build_meta.libraries.extend(["amdhip64"])
                 self.build_meta.libpaths.append(lib64)
-                self.build_meta.libpaths.append(Path(TENSORVIEW_HIP_LINK_PATH))
                 if not compat.InWindows and not CUMM_DISABLE_JIT:
                     # local builds find the ROCm runtime through a run path;
                     # wheels (CUMM_DISABLE_JIT=1) preload it in cumm/__init__.py
