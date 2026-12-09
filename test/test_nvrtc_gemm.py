@@ -119,12 +119,13 @@ def test_nvrtc_gemm(ds, trans):
     _run_rtc_gemm(params, 133, 70, 96)
 
 
+@pytest.mark.parametrize("tile_k", [32, 64])
 @pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
 @pytest.mark.parametrize("ds", ["f16,f16,f16,f32,f32",
                                 "bf16,bf16,f32,f32,f32"])
-def test_nvrtc_matrix_instruction_gemm(algo_name, ds):
+def test_nvrtc_matrix_instruction_gemm(algo_name, ds, tile_k):
     """the AMD matrix-instruction family the device supports, compiled at
-    run time."""
+    run time. Tile K 64 takes 32-K steps on gfx1250."""
     from cumm import tensorview as tv
     from cumm.constants import CUMM_HIP_BUILD
     from cumm.gemm import kernel
@@ -134,8 +135,8 @@ def test_nvrtc_matrix_instruction_gemm(algo_name, ds):
     if (not CUMM_HIP_BUILD or algo_name not in
             get_available_algo_str_from_gfx(tv.get_device_arch())):
         pytest.skip(f"device has no {algo_name}")
-    params = GemmAlgoParams((64, 64, 32), (32, 32, 32), 2, ds, False, True,
-                            False, kernel.GemmAlgo(algo_name),
+    params = GemmAlgoParams((64, 64, tile_k), (32, 32, tile_k), 2, ds, False,
+                            True, False, kernel.GemmAlgo(algo_name),
                             TensorOp((16, 16, 16)))
     _run_rtc_gemm(params, 136, 72, 96)
 
