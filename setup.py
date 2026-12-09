@@ -187,6 +187,8 @@ class CopyHeaderCallback(ExtCallback):
         cccl_path = root / "third_party" / "cccl"
         shutil.copytree(code_path, include_path)
         from cumm.constants import ROCM_PREBUILT_MARKER
+        # package_dir may hold one from an earlier build (build/lib.*)
+        (package_dir / "cumm" / ROCM_PREBUILT_MARKER).unlink(missing_ok=True)
         if CUMM_HIP_BUILD:
             # NVIDIA libcu++ and libcudadevrt are not part of a ROCm wheel.
             from cumm.common import get_hip_archs
