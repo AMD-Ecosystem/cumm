@@ -27,11 +27,24 @@ cuda_ver = os.getenv("CUMM_CUDA_VERSION", None)
 if cuda_ver is not None and cuda_ver != "":
     cuda_ver = cuda_ver.replace(".", "")  # 10.2 to 102
     RELEASE_NAME += "-cu{}".format(cuda_ver)
-# cumm/constants.py without importing the cumm package
-_constants_spec = importlib.util.spec_from_file_location(
-    "_cumm_constants", Path(__file__).parent / "cumm" / "constants.py")
-_constants = importlib.util.module_from_spec(_constants_spec)
-_constants_spec.loader.exec_module(_constants)
+
+
+def _load_constants():
+    # cumm/constants.py without importing the cumm package
+    spec = importlib.util.spec_from_file_location(
+        "_cumm_constants", Path(__file__).parent / "cumm" / "constants.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_constants = _load_constants()
+if _constants.TENSORVIEW_IS_ROCM_PREBUILT:
+    # left in the source tree by an earlier in-place build
+    # (CUMM_DISABLE_JIT=1 pip install -e .). It describes that build, not
+    # this one, which writes its own.
+    (Path(__file__).parent / "cumm" / _constants.ROCM_PREBUILT_MARKER).unlink()
+    _constants = _load_constants()
 CUMM_HIP_BUILD = _constants.CUMM_HIP_BUILD
 CUMM_ROCM_BUILD_VERSION = _constants.CUMM_ROCM_BUILD_VERSION
 CUMM_ROCM_FROM_PIP_SDK = _constants.CUMM_ROCM_FROM_PIP_SDK
