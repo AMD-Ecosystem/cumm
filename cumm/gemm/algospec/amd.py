@@ -58,7 +58,10 @@ def _check_family(algo: GemmAlgo, tile_shape, warp_tile_shape,
                                               dtypes.bfloat16)
     assert warp_tile_shape[2] == tile_shape[2], "split k inside a block isn't supported"
     assert warp_tile_shape[0] % 16 == 0 and warp_tile_shape[1] % 16 == 0
-    assert tile_shape[2] % 16 == 0
+    # the block pipeline loads the next tile in the first warp K step and
+    # stores it in the last, and double buffers warp fragments by step
+    # parity: it needs an even number of 16-K steps, at least two.
+    assert tile_shape[2] % 32 == 0, "tile K must be a multiple of 32"
 
 
 class InputAmd(bases.Input):
