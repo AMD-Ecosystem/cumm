@@ -34,6 +34,7 @@ _constants = importlib.util.module_from_spec(_constants_spec)
 _constants_spec.loader.exec_module(_constants)
 CUMM_HIP_BUILD = _constants.CUMM_HIP_BUILD
 CUMM_ROCM_BUILD_VERSION = _constants.CUMM_ROCM_BUILD_VERSION
+CUMM_ROCM_FROM_PIP_SDK = _constants.CUMM_ROCM_FROM_PIP_SDK
 if CUMM_HIP_BUILD:
     # named after the ROCm version the build uses: ROCm 10.2 gives
     # cumm-rocm102.
@@ -60,7 +61,7 @@ REQUIRED = [
     "sympy",
     "contextvars; python_version == \"3.6\"",
 ]
-if CUMM_HIP_BUILD:
+if CUMM_HIP_BUILD and CUMM_ROCM_FROM_PIP_SDK:
     # the ROCm runtime packages of the release the build used, as in the name
     REQUIRED.append("rocm[libraries]=={}.{}.*".format(*CUMM_ROCM_BUILD_VERSION))
 

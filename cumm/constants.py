@@ -99,6 +99,8 @@ CUMM_HIP_BUILD = False
 CUMM_ROCM_PATH: Optional[Path] = None
 # ROCm major and minor version of a HIP build
 CUMM_ROCM_BUILD_VERSION: Optional[Tuple[int, int]] = None
+# a HIP build uses the ROCm SDK installed from pip (rocm[devel])
+CUMM_ROCM_FROM_PIP_SDK = False
 # gfx targets a ROCm wheel was built for
 CUMM_ROCM_PREBUILT_ARCHS: List[str] = []
 if TENSORVIEW_IS_CUDA_PREBUILT:
@@ -136,6 +138,7 @@ else:
             CUMM_HIP_BUILD = True
             CUMM_CPU_ONLY_BUILD = False
             CUMM_ROCM_BUILD_VERSION = _read_rocm_version(CUMM_ROCM_PATH)
+            CUMM_ROCM_FROM_PIP_SDK = CUMM_ROCM_PATH.name == "_rocm_sdk_devel"
         elif _CUMM_ROCM_ENV == "1":
             raise RuntimeError(
                 "CUMM_ROCM=1 but no ROCm installation was found. Set ROCM_PATH "
