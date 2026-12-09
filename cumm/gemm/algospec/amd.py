@@ -64,6 +64,18 @@ def _check_family(algo: GemmAlgo, tile_shape, warp_tile_shape,
     assert tile_shape[2] % 32 == 0, "tile K must be a multiple of 32"
 
 
+def _check_input_coverage(input_spec: bases.Input):
+    # the global load thread maps must give every thread one place and load
+    # the whole tile: a raked warp whose contiguous extent does not divide
+    # the warp leaves part of the tile unloaded.
+    for name, tmap in (("A", input_spec.tmap_a), ("B", input_spec.tmap_b)):
+        covered = tmap.warp_count * tmap.iterations * tmap.warp_shape
+        assert (covered == tmap.tile_access_shape and
+                tmap.warp_count.prod() * tmap.warp_size == tmap.num_threads), (
+                    f"the {name} load thread map does not cover the tile "
+                    f"{list(tmap.tile_shape)}")
+
+
 class InputAmd(bases.Input):
     def __init__(self,
                  tile_shape: MetaArray[int],
@@ -414,6 +426,7 @@ class AlgoSpecificAmd(object):
         self.input_spec = InputAmd(tile_shape, warp_tile_shape, dtype_a,
                                    dtype_b, trans_a, trans_b, algo,
                                    shuffle_stride)
+        _check_input_coverage(self.input_spec)
         self.mma_spec = MmaAmd(self.input_spec, tile_shape, warp_tile_shape,
                                num_stage, dtype_a, dtype_b, dtype_acc,
                                trans_a, trans_b, algo)

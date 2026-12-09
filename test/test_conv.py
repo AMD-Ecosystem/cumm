@@ -597,3 +597,26 @@ def test_hip_smem_limit():
     assert names == [gen_gemm_kernels(p).get_algo_name() for p in small]
     with pytest.raises(ValueError, match="shared memory"):
         ConvMainUnitTest([big])
+
+
+@pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
+def test_amd_tile_refused(algo_name):
+    """AMD conv tiles whose global load thread map leaves part of the tile
+    unloaded are refused when the kernel is generated."""
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.conv.bases import NHWC, ConvIterAlgo, ConvOpType
+    from cumm.conv.main import ConvAlgoParams, gen_gemm_kernels
+    from cumm.gemm.algospec.core import GemmAlgo, TensorOp
+    if not CUMM_HIP_BUILD:
+        pytest.skip("HIP build only")
+
+    def gen(op_type, k):
+        return gen_gemm_kernels(
+            ConvAlgoParams(2, op_type, ConvIterAlgo.Optimized, (64, 64, k),
+                           (32, 32, k), 2, "f16,f16,f16,f32,f32", NHWC, NHWC,
+                           NHWC, GemmAlgo(algo_name), TensorOp((16, 16, 16))))
+
+    for op_type in [ConvOpType.kForward, ConvOpType.kBackwardInput]:
+        with pytest.raises(AssertionError, match="does not cover"):
+            gen(op_type, 96)
+        gen(op_type, 64)

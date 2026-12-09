@@ -9,7 +9,7 @@ from cumm import dtypes
 from cumm.conv.bases import ConvIterAlgo, ConvOpType
 from cumm.conv.params import ConvProblem
 from cumm.gemm.algospec.amd import (_FAMILY_INFO, MmaAmd, OutputAmd,
-                                    _check_family)
+                                    _check_family, _check_input_coverage)
 from cumm.gemm.algospec.core import GemmAlgo, ShuffleStrideType, TensorOp
 from cumm.gemm.core import MetaArray
 
@@ -42,6 +42,7 @@ class AlgoSpecificAmd(object):
                                       mask_sparse, increment_k_first,
                                       access_per_vector,
                                       warp_size=self.warp_size)
+        _check_input_coverage(self.input_spec)
         self.mma_spec = MmaAmd(self.input_spec, tile_shape, warp_tile_shape,
                                num_stage, dtype_a, dtype_b, dtype_acc,
                                trans_a, trans_b, algo)

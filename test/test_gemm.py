@@ -314,3 +314,33 @@ def test_hip_smem_limit():
     assert names == [gen_gemm_kernels(simt[1]).get_algo_name()]
     with pytest.raises(ValueError, match="shared memory"):
         GemmMainUnitTest([simt[0], mfma])
+
+
+@pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
+def test_amd_tile_refused(algo_name):
+    """AMD tiles the block pipeline or the global load thread maps cannot
+    handle are refused when the kernel is generated."""
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.gemm import kernel
+    from cumm.gemm.algospec.core import TensorOp
+    from cumm.gemm.main import GemmAlgoParams, gen_gemm_kernels
+    if not CUMM_HIP_BUILD:
+        pytest.skip("HIP build only")
+
+    def gen(m, n, k, ta=False, tb=False):
+        return gen_gemm_kernels(
+            GemmAlgoParams((m, n, k), (32, 32, k), 2, "f16,f16,f16,f32,f32",
+                           ta, tb, False, kernel.GemmAlgo(algo_name),
+                           TensorOp((16, 16, 16))))
+
+    for k in [16, 48]:
+        with pytest.raises(AssertionError, match="multiple of 32"):
+            gen(64, 64, k)
+    # 12, 20 or 24 threads of 16-byte loads along K do not divide the
+    # 32-thread rows of the load warp
+    for k in [96, 160, 192]:
+        for ta, tb in [(False, False), (True, True)]:
+            with pytest.raises(AssertionError, match="does not cover"):
+                gen(64, 64, k, ta, tb)
+    for k in [32, 64, 128]:
+        gen(64, 64, k)
