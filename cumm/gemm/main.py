@@ -43,6 +43,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from cumm.conv.main import GemmKernel as ConvKernel
 
+# the families a HIP build generates
+_HIP_GEMM_ALGOS = (GemmAlgo.Simt, GemmAlgo.SimtDP4A, GemmAlgo.SimtDP2A,
+                   GemmAlgo.AmdMfma, GemmAlgo.AmdWmma)
+
 class GemmAlgoParams(object):
     def __init__(
             self,
@@ -99,6 +103,10 @@ class GemmAlgoParams(object):
                 if (self.trans_a or not self.trans_b):
                     return True
         if CUMM_HIP_BUILD:
+            # NVIDIA tensor-op kernels have no HIP form, and some of their
+            # descriptors cannot even be built.
+            if self.algo not in _HIP_GEMM_ALGOS:
+                return True
             return self.kernel_smem_size() > HIP_MAX_SMEM_PER_BLOCK
         return False
 

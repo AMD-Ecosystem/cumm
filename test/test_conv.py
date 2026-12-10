@@ -599,6 +599,32 @@ def test_hip_smem_limit():
         ConvMainUnitTest([big])
 
 
+def test_hip_skips_nvidia_tensor_op():
+    """NVIDIA tensor-op descriptors are skipped on HIP without building the
+    kernel; the Turing int8 one with access_per_vector=0 cannot be built."""
+    from cumm.constants import CUMM_HIP_BUILD
+    from cumm.conv.bases import NHWC, ConvIterAlgo
+    from cumm.conv.main import (ConvAlgoParams, ConvFwdAndBwdInput,
+                                gen_gemm_params)
+    from cumm.gemm.algospec.core import GemmAlgo, TensorOp
+    if not CUMM_HIP_BUILD:
+        pytest.skip("HIP build only")
+    for apv in [0, 1]:
+        assert gen_gemm_params(ConvFwdAndBwdInput, (64, 64, 32), (32, 32, 32),
+                               2, ConvIterAlgo.Optimized, 2,
+                               ["s8,s8,s8,s32,f32"], NHWC, NHWC, NHWC,
+                               GemmAlgo.Turing, TensorOp((16, 8, 16)),
+                               access_per_vector=apv, is_nvrtc=True,
+                               int8_inference=True, dynamic_mask=False) == []
+    for algo, top in [(GemmAlgo.Volta, (8, 8, 4)), (GemmAlgo.Turing, (16, 8, 8)),
+                      (GemmAlgo.Ampere, (16, 8, 16))]:
+        p = ConvAlgoParams(2, ConvFwdAndBwdInput[0], ConvIterAlgo.Optimized,
+                           (64, 64, 32), (32, 32, 32), 2,
+                           "f16,f16,f16,f32,f32", NHWC, NHWC, NHWC, algo,
+                           TensorOp(top), access_per_vector=0)
+        assert p.skipped()
+
+
 @pytest.mark.parametrize("algo_name", ["AmdMfma", "AmdWmma"])
 def test_amd_tile_refused(algo_name):
     """AMD conv tiles whose global load thread map leaves part of the tile
